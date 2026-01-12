@@ -43,6 +43,10 @@ token.json
 *.pem
 *.key
 
+# Cache database
+thread_cache.db
+*.db
+
 # Environment files with secrets
 .env
 

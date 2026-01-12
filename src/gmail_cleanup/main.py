@@ -323,12 +323,28 @@ def _print_summary(stats):
 
     table.add_row("Threads Scanned", str(stats.threads_scanned))
     table.add_row("Threads Deleted", str(stats.threads_deleted))
-    table.add_row("Preserved (Label)", str(stats.threads_preserved_by_label))
+    table.add_row("Preserved (KEEP Label)", str(stats.threads_preserved_by_label))
+    table.add_row("Preserved (KEEP_nnn)", str(stats.threads_preserved_by_label_days))
     table.add_row("Preserved (Contact)", str(stats.threads_preserved_by_contact))
     table.add_row("Errors", str(stats.threads_errored))
 
     console.print()
     console.print(table)
+
+    # Print contact location breakdown if there are preserved contacts
+    if stats.threads_preserved_by_contact > 0:
+        loc_table = Table(title="Contact Location Breakdown")
+        loc_table.add_column("Location", style="cyan")
+        loc_table.add_column("Count", style="green")
+
+        loc_stats = stats.contact_location_stats
+        loc_table.add_row("From", str(loc_stats.from_count))
+        loc_table.add_row("To", str(loc_stats.to_count))
+        loc_table.add_row("CC", str(loc_stats.cc_count))
+        loc_table.add_row("BCC", str(loc_stats.bcc_count))
+
+        console.print()
+        console.print(loc_table)
 
 
 if __name__ == "__main__":

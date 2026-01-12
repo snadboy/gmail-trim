@@ -7,7 +7,7 @@ import pytest
 
 from gmail_cleanup.cleanup_service import CleanupService
 from gmail_cleanup.config import Settings
-from gmail_cleanup.models import ThreadInfo, ThreadStatus
+from gmail_cleanup.models import ThreadAddresses, ThreadInfo, ThreadStatus
 
 
 class TestCleanupService:
@@ -47,7 +47,9 @@ class TestCleanupService:
     ):
         """Test thread preserved by keeper contact."""
         cleanup_service._keeper_emails = {"sender@example.com"}
-        sample_thread_info.addresses = {"sender@example.com"}
+        sample_thread_info.addresses = ThreadAddresses(
+            from_addresses={"sender@example.com"}
+        )
 
         status = cleanup_service._determine_status(sample_thread_info)
 
@@ -58,7 +60,9 @@ class TestCleanupService:
     ):
         """Test thread not preserved."""
         cleanup_service._keeper_emails = {"other@example.com"}
-        sample_thread_info.addresses = {"sender@example.com"}
+        sample_thread_info.addresses = ThreadAddresses(
+            from_addresses={"sender@example.com"}
+        )
         sample_thread_info.labels = []
 
         status = cleanup_service._determine_status(sample_thread_info)
@@ -77,7 +81,7 @@ class TestCleanupService:
             id="thread1",
             subject="Test",
             date=datetime(2024, 1, 1),
-            addresses={"test@example.com"},
+            addresses=ThreadAddresses(to_addresses={"test@example.com"}),
         )
 
         service = CleanupService(
@@ -104,7 +108,7 @@ class TestCleanupService:
             id="thread1",
             subject="Test",
             date=datetime(2024, 1, 1),
-            addresses={"test@example.com"},
+            addresses=ThreadAddresses(to_addresses={"test@example.com"}),
         )
         mock_gmail_client.trash_thread.return_value = True
 
@@ -128,7 +132,7 @@ class TestCleanupService:
             id="thread1",
             subject="Test",
             date=datetime(2024, 1, 1),
-            addresses={"test@example.com"},
+            addresses=ThreadAddresses(to_addresses={"test@example.com"}),
         )
         mock_gmail_client.delete_thread.return_value = True
 
@@ -151,7 +155,9 @@ class TestCleanupService:
             id="thread1",
             subject="Test",
             date=datetime(2024, 1, 1),
-            addresses={"keeper1@example.com"},  # In keeper emails
+            addresses=ThreadAddresses(
+                from_addresses={"keeper1@example.com"}  # In keeper emails
+            ),
         )
 
         service = CleanupService(

@@ -8,6 +8,7 @@ from gmail_cleanup.models import (
     ContactGroup,
     EmailAddress,
     RunStatistics,
+    ThreadAddresses,
     ThreadInfo,
     ThreadStatus,
 )
@@ -47,14 +48,19 @@ class TestThreadInfo:
         assert thread.subject is None
         assert thread.snippet is None
         assert thread.labels == []
-        assert thread.addresses == set()
+        assert thread.addresses.all_addresses == set()
         assert thread.message_count == 0
 
     def test_with_addresses(self):
         """Test thread with email addresses."""
-        addresses = {"a@example.com", "b@example.com"}
+        addresses = ThreadAddresses(
+            from_addresses={"a@example.com"},
+            to_addresses={"b@example.com"},
+        )
         thread = ThreadInfo(id="123", date=datetime.now(), addresses=addresses)
-        assert thread.addresses == addresses
+        assert thread.addresses.from_addresses == {"a@example.com"}
+        assert thread.addresses.to_addresses == {"b@example.com"}
+        assert thread.addresses.all_addresses == {"a@example.com", "b@example.com"}
 
 
 class TestContactGroup:
@@ -95,9 +101,10 @@ class TestRunStatistics:
         stats = RunStatistics(
             started_at=datetime.now(),
             threads_preserved_by_label=10,
+            threads_preserved_by_label_days=3,
             threads_preserved_by_contact=5,
         )
-        assert stats.threads_preserved_total == 15
+        assert stats.threads_preserved_total == 18
 
     def test_default_counters(self):
         """Test that counters default to zero."""

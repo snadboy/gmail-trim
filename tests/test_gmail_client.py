@@ -6,7 +6,125 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from gmail_cleanup.exceptions import LabelNotFoundError
-from gmail_cleanup.gmail_client import GmailClient
+from gmail_cleanup.gmail_client import GmailClient, build_search_query
+
+
+class TestBuildSearchQuery:
+    """Tests for build_search_query function."""
+
+    def test_basic_query(self):
+        """Test basic query with only required parameters."""
+        query = build_search_query(days_threshold=30, keep_label="keep")
+        assert query == "older_than:30d -label:keep -in:trash -in:spam"
+
+    def test_exclude_starred(self):
+        """Test query with starred emails excluded."""
+        query = build_search_query(
+            days_threshold=30, keep_label="keep", exclude_starred=True
+        )
+        assert "-is:starred" in query
+        assert query == "older_than:30d -label:keep -in:trash -in:spam -is:starred"
+
+    def test_exclude_important(self):
+        """Test query with important emails excluded."""
+        query = build_search_query(
+            days_threshold=30, keep_label="keep", exclude_important=True
+        )
+        assert "-is:important" in query
+
+    def test_exclude_attachments(self):
+        """Test query with attachment emails excluded."""
+        query = build_search_query(
+            days_threshold=30, keep_label="keep", exclude_with_attachments=True
+        )
+        assert "-has:attachment" in query
+
+    def test_max_email_size(self):
+        """Test query with size filter."""
+        query = build_search_query(
+            days_threshold=30, keep_label="keep", max_email_size="5M"
+        )
+        assert "smaller:5M" in query
+
+    def test_exclude_labels(self):
+        """Test query with additional excluded labels."""
+        query = build_search_query(
+            days_threshold=30,
+            keep_label="keep",
+            exclude_labels=["Work", "Projects"],
+        )
+        assert "-label:Work" in query
+        assert "-label:Projects" in query
+
+    def test_exclude_labels_with_spaces(self):
+        """Test query with labels containing spaces."""
+        query = build_search_query(
+            days_threshold=30,
+            keep_label="keep",
+            exclude_labels=["My Work", "Important Projects"],
+        )
+        assert '-label:"My Work"' in query
+        assert '-label:"Important Projects"' in query
+
+    def test_include_only_labels(self):
+        """Test query with include-only labels."""
+        query = build_search_query(
+            days_threshold=30,
+            keep_label="keep",
+            include_only_labels=["Newsletters", "Promotions"],
+        )
+        assert "(label:Newsletters OR label:Promotions)" in query
+
+    def test_include_only_labels_with_spaces(self):
+        """Test query with include-only labels containing spaces."""
+        query = build_search_query(
+            days_threshold=30,
+            keep_label="keep",
+            include_only_labels=["My Newsletters"],
+        )
+        assert '(label:"My Newsletters")' in query
+
+    def test_all_filters_combined(self):
+        """Test query with all filters enabled."""
+        query = build_search_query(
+            days_threshold=60,
+            keep_label="KEEP",
+            exclude_starred=True,
+            exclude_important=True,
+            exclude_with_attachments=True,
+            max_email_size="10M",
+            exclude_labels=["Work"],
+            include_only_labels=["Newsletters"],
+        )
+        assert "older_than:60d" in query
+        assert "-label:KEEP" in query
+        assert "-in:trash" in query
+        assert "-in:spam" in query
+        assert "-is:starred" in query
+        assert "-is:important" in query
+        assert "-has:attachment" in query
+        assert "smaller:10M" in query
+        assert "-label:Work" in query
+        assert "(label:Newsletters)" in query
+
+    def test_different_days_threshold(self):
+        """Test query with different days threshold."""
+        query = build_search_query(days_threshold=90, keep_label="keep")
+        assert "older_than:90d" in query
+
+    def test_empty_exclude_labels(self):
+        """Test that empty exclude_labels doesn't affect query."""
+        query = build_search_query(
+            days_threshold=30, keep_label="keep", exclude_labels=[]
+        )
+        assert query == "older_than:30d -label:keep -in:trash -in:spam"
+
+    def test_empty_include_only_labels(self):
+        """Test that empty include_only_labels doesn't affect query."""
+        query = build_search_query(
+            days_threshold=30, keep_label="keep", include_only_labels=[]
+        )
+        assert query == "older_than:30d -label:keep -in:trash -in:spam"
 
 
 class TestGmailClient:

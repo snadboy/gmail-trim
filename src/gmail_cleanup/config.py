@@ -117,6 +117,48 @@ class Settings(BaseSettings):
         description="Maximum threads to process per run",
     )
 
+    # Search filters (all default to OFF - user must explicitly enable)
+    exclude_starred: bool = Field(
+        default=False,
+        description="Exclude starred emails from cleanup",
+    )
+    exclude_important: bool = Field(
+        default=False,
+        description="Exclude emails marked as important",
+    )
+    exclude_with_attachments: bool = Field(
+        default=False,
+        description="Exclude emails with attachments",
+    )
+    max_email_size: Optional[str] = Field(
+        default=None,
+        description="Only process emails smaller than this (e.g., '5M', '500K')",
+    )
+    exclude_labels: List[str] = Field(
+        default_factory=list,
+        description="Additional labels to exclude from cleanup",
+    )
+    include_only_labels: List[str] = Field(
+        default_factory=list,
+        description="If set, only process emails with these labels",
+    )
+
+    # Caching
+    enable_cache: bool = Field(
+        default=True,
+        description="Enable thread decision caching for faster subsequent runs",
+    )
+    cache_path: Optional[Path] = Field(
+        default=None,
+        description="Path to cache database (default: alongside token.json)",
+    )
+    cache_prune_days: int = Field(
+        default=90,
+        ge=1,
+        le=365,
+        description="Remove cache entries older than this many days",
+    )
+
     # Keeper groups (comma-separated in env var)
     keeper_groups: List[str] = Field(
         default_factory=lambda: ["keeper"],
@@ -165,12 +207,25 @@ class Settings(BaseSettings):
         description="Webhook URL for completion notifications",
     )
 
-    @field_validator("keeper_groups", mode="before")
+    @field_validator("keeper_groups", "exclude_labels", "include_only_labels", mode="before")
     @classmethod
-    def parse_keeper_groups(cls, v):
+    def parse_comma_separated_list(cls, v):
         """Parse comma-separated string into list."""
         if isinstance(v, str):
-            return [g.strip() for g in v.split(",") if g.strip()]
+            return [item.strip() for item in v.split(",") if item.strip()]
+        return v
+
+    @field_validator("max_email_size")
+    @classmethod
+    def validate_email_size(cls, v):
+        """Validate email size format (e.g., '5M', '500K')."""
+        import re
+        if v is None:
+            return v
+        if not re.match(r"^\d+[KkMm]?$", v):
+            raise ValueError(
+                f"Invalid size format: {v}. Use format like '5M', '500K', or '1000000'"
+            )
         return v
 
     @field_validator("log_level")
@@ -225,6 +280,32 @@ def _flatten_yaml_config(raw: dict) -> dict:
             flat["batch_size"] = gmail["batch_size"]
         if "max_threads_per_run" in gmail:
             flat["max_threads"] = gmail["max_threads_per_run"]
+
+    # Search filters
+    if "filters" in raw:
+        filters = raw["filters"]
+        if "exclude_starred" in filters:
+            flat["exclude_starred"] = filters["exclude_starred"]
+        if "exclude_important" in filters:
+            flat["exclude_important"] = filters["exclude_important"]
+        if "exclude_with_attachments" in filters:
+            flat["exclude_with_attachments"] = filters["exclude_with_attachments"]
+        if "max_email_size" in filters:
+            flat["max_email_size"] = filters["max_email_size"]
+        if "exclude_labels" in filters:
+            flat["exclude_labels"] = filters["exclude_labels"]
+        if "include_only_labels" in filters:
+            flat["include_only_labels"] = filters["include_only_labels"]
+
+    # Cache settings
+    if "cache" in raw:
+        cache = raw["cache"]
+        if "enabled" in cache:
+            flat["enable_cache"] = cache["enabled"]
+        if "path" in cache:
+            flat["cache_path"] = cache["path"]
+        if "prune_days" in cache:
+            flat["cache_prune_days"] = cache["prune_days"]
 
     # Keeper groups
     if "keeper_groups" in raw:

@@ -12,7 +12,7 @@ from googleapiclient.errors import HttpError
 
 from gmail_cleanup.exceptions import ApiError, LabelNotFoundError, RateLimitError
 from gmail_cleanup.logging_config import get_logger
-from gmail_cleanup.models import ThreadInfo, ThreadStatus
+from gmail_cleanup.models import ThreadAddresses, ThreadInfo, ThreadStatus
 
 logger = get_logger("gmail_client")
 
@@ -21,6 +21,74 @@ MAX_RETRIES = 5
 BASE_DELAY = 1.0
 MAX_DELAY = 60.0
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
+
+def build_search_query(
+    days_threshold: int,
+    keep_label: str,
+    exclude_starred: bool = False,
+    exclude_important: bool = False,
+    exclude_with_attachments: bool = False,
+    max_email_size: Optional[str] = None,
+    exclude_labels: Optional[List[str]] = None,
+    include_only_labels: Optional[List[str]] = None,
+) -> str:
+    """Build Gmail search query with all exclusions.
+
+    Args:
+        days_threshold: Find emails older than this many days
+        keep_label: Label that preserves emails (excluded from search)
+        exclude_starred: Exclude starred emails
+        exclude_important: Exclude emails marked as important
+        exclude_with_attachments: Exclude emails with attachments
+        max_email_size: Only process emails smaller than this (e.g., '5M')
+        exclude_labels: Additional labels to exclude
+        include_only_labels: If set, only process emails with these labels
+
+    Returns:
+        Gmail search query string
+    """
+    parts = [f"older_than:{days_threshold}d"]
+
+    # Core exclusions (always applied)
+    parts.append(f"-label:{keep_label}")
+    parts.append("-in:trash")
+    parts.append("-in:spam")
+
+    # Optional exclusions based on settings
+    if exclude_starred:
+        parts.append("-is:starred")
+
+    if exclude_important:
+        parts.append("-is:important")
+
+    if exclude_with_attachments:
+        parts.append("-has:attachment")
+
+    if max_email_size:
+        parts.append(f"smaller:{max_email_size}")
+
+    # Label-based filtering
+    if exclude_labels:
+        for label in exclude_labels:
+            # Handle labels with spaces by quoting
+            if " " in label:
+                parts.append(f'-label:"{label}"')
+            else:
+                parts.append(f"-label:{label}")
+
+    if include_only_labels:
+        # Build OR clause for included labels
+        label_clauses = []
+        for label in include_only_labels:
+            if " " in label:
+                label_clauses.append(f'label:"{label}"')
+            else:
+                label_clauses.append(f"label:{label}")
+        if label_clauses:
+            parts.append(f"({' OR '.join(label_clauses)})")
+
+    return " ".join(parts)
 
 
 class GmailClient:
@@ -34,6 +102,7 @@ class GmailClient:
         """
         self.service = build("gmail", "v1", credentials=credentials)
         self._label_cache: Optional[dict] = None
+        self._label_id_to_name: Optional[dict] = None
         logger.debug("Gmail client initialized")
 
     def get_labels(self) -> dict[str, str]:
@@ -51,8 +120,22 @@ class GmailClient:
 
         labels = result.get("labels", [])
         self._label_cache = {label["name"]: label["id"] for label in labels}
+        self._label_id_to_name = {label["id"]: label["name"] for label in labels}
         logger.debug("Loaded labels", count=len(self._label_cache))
         return self._label_cache
+
+    def get_label_name(self, label_id: str) -> Optional[str]:
+        """Get label name from label ID.
+
+        Args:
+            label_id: Gmail label ID
+
+        Returns:
+            Label name or None if not found
+        """
+        if self._label_id_to_name is None:
+            self.get_labels()
+        return self._label_id_to_name.get(label_id)
 
     def verify_label_exists(self, label_name: str) -> str:
         """Verify a label exists and return its ID.
@@ -77,6 +160,12 @@ class GmailClient:
         keep_label: str,
         batch_size: int = 100,
         max_results: Optional[int] = None,
+        exclude_starred: bool = False,
+        exclude_important: bool = False,
+        exclude_with_attachments: bool = False,
+        max_email_size: Optional[str] = None,
+        exclude_labels: Optional[List[str]] = None,
+        include_only_labels: Optional[List[str]] = None,
     ) -> Iterator[str]:
         """Search for threads matching cleanup criteria.
 
@@ -85,12 +174,27 @@ class GmailClient:
             keep_label: Label that preserves emails (excluded from search)
             batch_size: Number of results per API call
             max_results: Maximum total results to return
+            exclude_starred: Exclude starred emails
+            exclude_important: Exclude emails marked as important
+            exclude_with_attachments: Exclude emails with attachments
+            max_email_size: Only process emails smaller than this (e.g., '5M')
+            exclude_labels: Additional labels to exclude
+            include_only_labels: If set, only process emails with these labels
 
         Yields:
             Thread IDs matching the search criteria
         """
-        # Build search query
-        query = f"older_than:{days_threshold}d -label:{keep_label} -in:trash -in:spam"
+        # Build search query using the query builder
+        query = build_search_query(
+            days_threshold=days_threshold,
+            keep_label=keep_label,
+            exclude_starred=exclude_starred,
+            exclude_important=exclude_important,
+            exclude_with_attachments=exclude_with_attachments,
+            max_email_size=max_email_size,
+            exclude_labels=exclude_labels,
+            include_only_labels=include_only_labels,
+        )
         logger.info("Searching threads", query=query)
 
         page_token = None
@@ -176,19 +280,42 @@ class GmailClient:
             internal_date = int(first_msg.get("internalDate", 0)) / 1000
             date = datetime.fromtimestamp(internal_date)
 
-        # Get labels
-        labels = first_msg.get("labelIds", [])
+        # Get labels (IDs) - collect from all messages
+        label_ids: Set[str] = set()
+        for msg in messages:
+            label_ids.update(msg.get("labelIds", []))
+        labels = list(label_ids)
 
-        # Extract all email addresses from all messages
-        addresses: Set[str] = set()
+        # Convert label IDs to names
+        label_names = []
+        for label_id in labels:
+            name = self.get_label_name(label_id)
+            if name:
+                label_names.append(name)
+
+        # Extract all email addresses from all messages, organized by location
+        addresses = ThreadAddresses()
         for msg in messages:
             msg_headers = {
                 h["name"].lower(): h["value"]
                 for h in msg.get("payload", {}).get("headers", [])
             }
-            for field in ["from", "to", "cc", "bcc"]:
-                if field in msg_headers:
-                    addresses.update(self._extract_emails(msg_headers[field]))
+            if "from" in msg_headers:
+                addresses.from_addresses.update(
+                    self._extract_emails(msg_headers["from"])
+                )
+            if "to" in msg_headers:
+                addresses.to_addresses.update(
+                    self._extract_emails(msg_headers["to"])
+                )
+            if "cc" in msg_headers:
+                addresses.cc_addresses.update(
+                    self._extract_emails(msg_headers["cc"])
+                )
+            if "bcc" in msg_headers:
+                addresses.bcc_addresses.update(
+                    self._extract_emails(msg_headers["bcc"])
+                )
 
         return ThreadInfo(
             id=thread_id,
@@ -196,6 +323,7 @@ class GmailClient:
             snippet=result.get("snippet", "")[:100],
             date=date,
             labels=labels,
+            label_names=label_names,
             addresses=addresses,
             message_count=len(messages),
         )

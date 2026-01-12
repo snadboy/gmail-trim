@@ -7,7 +7,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from gmail_cleanup.config import Settings
-from gmail_cleanup.models import ContactGroup, RunStatistics, ThreadInfo, ThreadStatus
+from gmail_cleanup.models import (
+    ContactGroup,
+    RunStatistics,
+    ThreadAddresses,
+    ThreadInfo,
+    ThreadStatus,
+)
 
 
 @pytest.fixture
@@ -31,6 +37,7 @@ def sample_settings():
         keeper_groups=["keeper"],
         dry_run=True,
         permanent_delete=False,
+        enable_cache=False,  # Disable cache to prevent test interference
     )
 
 
@@ -43,7 +50,11 @@ def sample_thread_info():
         snippet="This is a test email...",
         date=datetime(2024, 1, 1, 12, 0, 0),
         labels=["INBOX"],
-        addresses={"sender@example.com", "recipient@example.com"},
+        label_names=["INBOX"],
+        addresses=ThreadAddresses(
+            from_addresses={"sender@example.com"},
+            to_addresses={"recipient@example.com"},
+        ),
         message_count=1,
         status=ThreadStatus.PENDING,
     )

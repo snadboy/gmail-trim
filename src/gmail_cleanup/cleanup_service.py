@@ -2,17 +2,32 @@
 
 import signal
 import time
-from datetime import datetime
-from typing import Optional, Set
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional, Set, Tuple
 
 import httplib2
 
+from gmail_cleanup.cache import (
+    CachedDecision,
+    CachedReason,
+    ThreadCache,
+    ThreadDecision,
+    compute_hash,
+)
 from gmail_cleanup.config import Settings
 from gmail_cleanup.contacts_client import ContactsClient
 from gmail_cleanup.exceptions import GmailCleanupError
 from gmail_cleanup.gmail_client import GmailClient
 from gmail_cleanup.logging_config import get_logger
-from gmail_cleanup.models import RunStatistics, ThreadInfo, ThreadStatus, WebhookPayload
+from gmail_cleanup.models import (
+    AddressLocation,
+    RunStatistics,
+    ThreadInfo,
+    ThreadStatus,
+    WebhookPayload,
+    parse_keep_days_label,
+)
 
 logger = get_logger("cleanup_service")
 
@@ -39,6 +54,16 @@ class CleanupService:
         self._keeper_emails: Optional[Set[str]] = None
         self._shutdown_requested = False
         self._start_time: Optional[float] = None
+        self._cache: Optional[ThreadCache] = None
+
+        # Initialize cache if enabled
+        if settings.enable_cache:
+            cache_path = settings.cache_path
+            if cache_path is None:
+                # Default: alongside token.json
+                cache_path = settings.token_path.parent / "thread_cache.db"
+            self._cache = ThreadCache(cache_path)
+            logger.debug("Cache initialized", path=str(cache_path))
 
     def run(self) -> RunStatistics:
         """Execute the cleanup process.
@@ -49,6 +74,7 @@ class CleanupService:
         stats = RunStatistics(
             started_at=datetime.now(),
             dry_run=self.settings.dry_run,
+            cache_enabled=self._cache is not None,
         )
         self._start_time = time.time()
 
@@ -62,6 +88,13 @@ class CleanupService:
                 days_threshold=self.settings.days_threshold,
                 keep_label=self.settings.keep_label,
                 keeper_groups=self.settings.keeper_groups,
+                exclude_starred=self.settings.exclude_starred,
+                exclude_important=self.settings.exclude_important,
+                exclude_with_attachments=self.settings.exclude_with_attachments,
+                max_email_size=self.settings.max_email_size,
+                exclude_labels=self.settings.exclude_labels or [],
+                include_only_labels=self.settings.include_only_labels or [],
+                cache_enabled=self._cache is not None,
             )
 
             # Verify keep label exists
@@ -71,8 +104,14 @@ class CleanupService:
             # Load keeper emails
             self._load_keeper_emails()
 
+            # Validate cache and handle invalidation
+            self._validate_cache()
+
             # Process threads
             self._process_threads(stats)
+
+            # Update cache metadata after successful run
+            self._finalize_cache()
 
         except GmailCleanupError as e:
             logger.error("Cleanup failed", error=str(e))
@@ -111,6 +150,123 @@ class CleanupService:
             sample=list(self._keeper_emails)[:3] if self._keeper_emails else [],
         )
 
+    def _validate_cache(self) -> None:
+        """Validate cache and invalidate stale entries."""
+        if not self._cache:
+            return
+
+        # Get current hashes
+        current_keeper_hash = compute_hash(self._keeper_emails or set())
+
+        # Get all KEEP_* label names for hash
+        all_labels = self.gmail.get_labels()
+        keep_labels = {
+            name for name in all_labels.keys()
+            if parse_keep_days_label(name) is not None
+        }
+        current_labels_hash = compute_hash(keep_labels)
+
+        # Check keeper emails hash
+        stored_keeper_hash = self._cache.get_keeper_emails_hash()
+        if stored_keeper_hash and stored_keeper_hash != current_keeper_hash:
+            count = self._cache.invalidate_by_reason(CachedReason.CONTACT)
+            logger.info(
+                "Keeper contacts changed, invalidated contact-based decisions",
+                invalidated=count,
+            )
+
+        # Check KEEP_* labels hash
+        stored_labels_hash = self._cache.get_keep_labels_hash()
+        if stored_labels_hash and stored_labels_hash != current_labels_hash:
+            count = self._cache.invalidate_by_reason(CachedReason.LABEL_DAYS)
+            logger.info(
+                "KEEP_* labels changed, invalidated label-days decisions",
+                invalidated=count,
+            )
+
+        # Check for expired retentions
+        expired_count = self._cache.invalidate_expired_retentions()
+        if expired_count:
+            logger.info("Invalidated expired retention decisions", count=expired_count)
+
+        # Prune old entries
+        pruned = self._cache.prune_old_entries(self.settings.cache_prune_days)
+        if pruned:
+            logger.debug("Pruned old cache entries", count=pruned)
+
+        # Log cache stats
+        cache_stats = self._cache.get_stats()
+        logger.info(
+            "Cache validated",
+            total_entries=cache_stats.total_entries,
+            keep_by_label=cache_stats.keep_by_label,
+            keep_by_label_days=cache_stats.keep_by_label_days,
+            keep_by_contact=cache_stats.keep_by_contact,
+        )
+
+    def _finalize_cache(self) -> None:
+        """Update cache metadata after successful run."""
+        if not self._cache:
+            return
+
+        # Store current hashes
+        current_keeper_hash = compute_hash(self._keeper_emails or set())
+        self._cache.set_keeper_emails_hash(current_keeper_hash)
+
+        # Store KEEP_* labels hash
+        all_labels = self.gmail.get_labels()
+        keep_labels = {
+            name for name in all_labels.keys()
+            if parse_keep_days_label(name) is not None
+        }
+        current_labels_hash = compute_hash(keep_labels)
+        self._cache.set_keep_labels_hash(current_labels_hash)
+
+        # Store run timestamp
+        self._cache.set_last_run_at(datetime.now())
+
+        logger.debug("Cache metadata updated")
+
+    def _save_to_cache(
+        self,
+        thread_info: ThreadInfo,
+        status: ThreadStatus,
+    ) -> None:
+        """Save a thread decision to cache.
+
+        Args:
+            thread_info: Thread information
+            status: Determined status
+        """
+        if not self._cache:
+            return
+
+        # Only cache "keep" decisions (deleted threads are gone)
+        if status not in (
+            ThreadStatus.PRESERVED_BY_LABEL,
+            ThreadStatus.PRESERVED_BY_LABEL_DAYS,
+            ThreadStatus.PRESERVED_BY_CONTACT,
+        ):
+            return
+
+        # Map status to cache reason
+        reason_map = {
+            ThreadStatus.PRESERVED_BY_LABEL: CachedReason.LABEL,
+            ThreadStatus.PRESERVED_BY_LABEL_DAYS: CachedReason.LABEL_DAYS,
+            ThreadStatus.PRESERVED_BY_CONTACT: CachedReason.CONTACT,
+        }
+
+        decision = ThreadDecision(
+            thread_id=thread_info.id,
+            decision=CachedDecision.KEEP,
+            reason=reason_map[status],
+            detail=thread_info.preserved_by_label or thread_info.preserved_by_contact,
+            thread_date=thread_info.date,
+            retention_days=thread_info.retention_days,
+        )
+
+        self._cache.save_decision(decision)
+
     def _process_threads(self, stats: RunStatistics) -> None:
         """Process threads matching cleanup criteria.
 
@@ -122,6 +278,12 @@ class CleanupService:
             keep_label=self.settings.keep_label,
             batch_size=self.settings.batch_size,
             max_results=self.settings.max_threads,
+            exclude_starred=self.settings.exclude_starred,
+            exclude_important=self.settings.exclude_important,
+            exclude_with_attachments=self.settings.exclude_with_attachments,
+            max_email_size=self.settings.max_email_size,
+            exclude_labels=self.settings.exclude_labels,
+            include_only_labels=self.settings.include_only_labels,
         )
 
         for thread_id in thread_ids:
@@ -131,6 +293,12 @@ class CleanupService:
                 break
 
             try:
+                # Check cache first (skip if already known to be kept)
+                if self._cache and self._cache.is_cached_keep(thread_id):
+                    stats.threads_skipped_cached += 1
+                    logger.debug("Thread skipped (cached keep)", thread_id=thread_id)
+                    continue
+
                 thread_info = self.gmail.get_thread_info(thread_id)
                 stats.threads_scanned += 1
 
@@ -140,17 +308,42 @@ class CleanupService:
 
                 if status == ThreadStatus.PRESERVED_BY_LABEL:
                     stats.threads_preserved_by_label += 1
+                    self._save_to_cache(thread_info, status)
                     logger.debug(
                         "Thread preserved by label",
                         thread_id=thread_id,
                         subject=thread_info.subject,
+                        label=thread_info.preserved_by_label,
+                    )
+                elif status == ThreadStatus.PRESERVED_BY_LABEL_DAYS:
+                    stats.threads_preserved_by_label_days += 1
+                    self._save_to_cache(thread_info, status)
+                    logger.debug(
+                        "Thread preserved by KEEP_nnn label",
+                        thread_id=thread_id,
+                        subject=thread_info.subject,
+                        label=thread_info.preserved_by_label,
+                        retention_days=thread_info.retention_days,
                     )
                 elif status == ThreadStatus.PRESERVED_BY_CONTACT:
                     stats.threads_preserved_by_contact += 1
+                    self._save_to_cache(thread_info, status)
+                    # Update contact location stats
+                    for loc in thread_info.preserved_contact_locations:
+                        if loc == AddressLocation.FROM:
+                            stats.contact_location_stats.from_count += 1
+                        elif loc == AddressLocation.TO:
+                            stats.contact_location_stats.to_count += 1
+                        elif loc == AddressLocation.CC:
+                            stats.contact_location_stats.cc_count += 1
+                        elif loc == AddressLocation.BCC:
+                            stats.contact_location_stats.bcc_count += 1
                     logger.debug(
                         "Thread preserved by contact",
                         thread_id=thread_id,
                         subject=thread_info.subject,
+                        contact=thread_info.preserved_by_contact,
+                        locations=[loc.value for loc in thread_info.preserved_contact_locations],
                     )
                 else:
                     # Delete the thread
@@ -171,25 +364,91 @@ class CleanupService:
     def _determine_status(self, thread_info: ThreadInfo) -> ThreadStatus:
         """Determine if a thread should be preserved.
 
+        Precedence (highest to lowest):
+        1. KEEP label - keep forever
+        2. KEEPER contact - keep forever (tracks location)
+        3. KEEP_nnn label - keep for nnn days (longest wins)
+
         Args:
             thread_info: Thread information
 
         Returns:
             ThreadStatus indicating preservation reason or pending deletion
         """
-        # Check for keep label (shouldn't happen since we exclude in search,
-        # but double-check)
+        # 1. Check for KEEP label (keep forever)
         keep_label_id = self.gmail.get_labels().get(self.settings.keep_label)
         if keep_label_id and keep_label_id in thread_info.labels:
+            thread_info.preserved_by_label = self.settings.keep_label
+            thread_info.retention_days = None  # None means forever
             return ThreadStatus.PRESERVED_BY_LABEL
 
-        # Check if any address is in keeper contacts
-        if self._keeper_emails:
-            for address in thread_info.addresses:
-                if address in self._keeper_emails:
-                    return ThreadStatus.PRESERVED_BY_CONTACT
+        # 2. Check if any address is in keeper contacts (keep forever)
+        keeper_match = self._find_keeper_contact(thread_info)
+        if keeper_match:
+            contact_email, locations = keeper_match
+            thread_info.preserved_by_contact = contact_email
+            thread_info.preserved_contact_locations = locations
+            thread_info.retention_days = None  # None means forever
+            return ThreadStatus.PRESERVED_BY_CONTACT
+
+        # 3. Check for KEEP_nnn labels (keep for nnn days)
+        keep_days_result = self._check_keep_days_labels(thread_info)
+        if keep_days_result:
+            label_name, days = keep_days_result
+            # Check if email is still within retention period
+            email_age_days = (datetime.now() - thread_info.date).days
+            if email_age_days <= days:
+                thread_info.preserved_by_label = label_name
+                thread_info.retention_days = days
+                return ThreadStatus.PRESERVED_BY_LABEL_DAYS
 
         return ThreadStatus.PENDING
+
+    def _find_keeper_contact(
+        self, thread_info: ThreadInfo
+    ) -> Optional[Tuple[str, list]]:
+        """Find if any address in the thread is in keeper contacts.
+
+        Args:
+            thread_info: Thread information
+
+        Returns:
+            Tuple of (matching email, list of AddressLocations) or None
+        """
+        if not self._keeper_emails:
+            return None
+
+        # Check all addresses and find which locations contain keeper emails
+        for address in thread_info.addresses.all_addresses:
+            if address in self._keeper_emails:
+                locations = thread_info.addresses.find_address_locations(address)
+                return (address, locations)
+
+        return None
+
+    def _check_keep_days_labels(
+        self, thread_info: ThreadInfo
+    ) -> Optional[Tuple[str, int]]:
+        """Check for KEEP_nnn labels and return the longest retention.
+
+        Args:
+            thread_info: Thread information
+
+        Returns:
+            Tuple of (label_name, days) for the longest retention, or None
+        """
+        max_days = 0
+        max_label = None
+
+        for label_name in thread_info.label_names:
+            days = parse_keep_days_label(label_name)
+            if days is not None and days > max_days:
+                max_days = days
+                max_label = label_name
+
+        if max_label:
+            return (max_label, max_days)
+        return None
 
     def _delete_thread(self, thread_info: ThreadInfo, stats: RunStatistics) -> None:
         """Delete or trash a thread.
@@ -263,8 +522,10 @@ class CleanupService:
         logger.info(
             "Progress",
             scanned=stats.threads_scanned,
+            skipped_cached=stats.threads_skipped_cached,
             deleted=stats.threads_deleted,
             preserved_label=stats.threads_preserved_by_label,
+            preserved_label_days=stats.threads_preserved_by_label_days,
             preserved_contact=stats.threads_preserved_by_contact,
             errors=stats.threads_errored,
         )
@@ -274,13 +535,20 @@ class CleanupService:
         logger.info(
             "Cleanup complete",
             dry_run=stats.dry_run,
+            cache_enabled=stats.cache_enabled,
             duration_seconds=stats.duration_seconds,
             threads_scanned=stats.threads_scanned,
+            threads_skipped_cached=stats.threads_skipped_cached,
             threads_deleted=stats.threads_deleted,
             threads_preserved_by_label=stats.threads_preserved_by_label,
+            threads_preserved_by_label_days=stats.threads_preserved_by_label_days,
             threads_preserved_by_contact=stats.threads_preserved_by_contact,
             threads_preserved_total=stats.threads_preserved_total,
             threads_errored=stats.threads_errored,
+            contact_from=stats.contact_location_stats.from_count,
+            contact_to=stats.contact_location_stats.to_count,
+            contact_cc=stats.contact_location_stats.cc_count,
+            contact_bcc=stats.contact_location_stats.bcc_count,
         )
 
     def _send_webhook(
