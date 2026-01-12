@@ -1,0 +1,60 @@
+# Gmail Auto-Cleanup Configuration
+# Copy this file and adjust values as needed
+# Environment variables take precedence over these values
+
+# Gmail settings
+gmail:
+  # Delete emails older than this many days
+  days_threshold: 30
+
+  # Gmail label that preserves emails from deletion
+  keep_label: "keep"
+
+  # Number of threads per API batch (10-500)
+  batch_size: 100
+
+  # Maximum threads to process per run
+  max_threads_per_run: 5000
+
+# Contact groups whose members' emails are preserved
+# Any email address in these groups will prevent thread deletion
+keeper_groups:
+  - "keeper"
+  # - "family"
+  # - "work-important"
+
+# Behavior settings
+behavior:
+  # Set to true to log what would be deleted without actually deleting
+  dry_run: false
+
+  # Set to true to permanently delete instead of moving to trash
+  permanent_delete: false
+
+  # Maximum runtime in seconds before graceful shutdown
+  max_runtime_seconds: 3600
+
+# Logging configuration
+logging:
+  # Level: DEBUG, INFO, WARNING, ERROR
+  level: "INFO"
+
+  # Format: json or text
+  format: "text"
+
+  # Optional: Log file path (logs to stderr if not set)
+  # file: "/var/log/gmail-cleanup/cleanup.log"
+
+  # Max log file size in bytes before rotation
+  max_size_bytes: 10485760
+
+  # Number of backup log files to keep
+  backup_count: 5
+
+# Optional: Webhook notifications
+notifications:
+  # URL to POST completion notifications
+  # webhook_url: "https://example.com/webhook"
+
+  notify_on_success: true
+  notify_on_failure: true
