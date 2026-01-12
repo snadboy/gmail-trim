@@ -8,9 +8,10 @@
 - Initial implementation of core cleanup service
 - Gmail client with label caching and retry logic
 - Contacts client for keeper email groups
-- Thread processing with KEEP and KEEP_nnn label support
+- Thread processing with KEEP and KEEP_nD/W/M label support
 - Dry-run mode
 - Basic search query: `older_than:{days}d -label:{keep_label} -in:trash -in:spam`
+
 - **Phase 1: Pre-Exclude Search Filters** (2026-01-12)
   - Added `build_search_query()` function with all filter options
   - New Settings fields: `exclude_starred`, `exclude_important`, `exclude_with_attachments`, `max_email_size`, `exclude_labels`, `include_only_labels`
@@ -23,54 +24,40 @@
   - Automatic invalidation when keeper contacts or KEEP_* labels change
   - Expired retention (KEEP_nnn) detection and invalidation
   - Cache settings: `enable_cache`, `cache_path`, `cache_prune_days`
-  - Full test coverage (23 new tests, 83 total passing)
+  - Full test coverage
+
+- **Bug Fixes & Improvements** (2026-01-12)
+  - Case-insensitive contact group lookup ("keeper" finds "KEEPER")
+  - Stricter KEEP label pattern: only KEEP_nD, KEEP_nW, KEEP_nM accepted
+  - Warning logged for unrecognized KEEP* labels (e.g., KEEP60, KEEP_2Y)
+  - Show KEEP-protected thread count at startup ("Threads protected by KEEP label: 500+")
+  - 96 tests passing
 
 ### In Progress
 - None
 
-## Active Design: Thread Caching & Pre-Exclude Filters
+## KEEP Label Patterns
 
-### Problem
-Current implementation fetches every thread matching basic criteria, then evaluates each one. Inefficient for:
-1. Re-processing threads already kept in previous runs
-2. Missing easy search-time exclusions
+### Accepted Formats
+| Format | Example | Days | Description |
+|--------|---------|------|-------------|
+| `KEEP` | `KEEP` | Forever | Main keep label (excluded from search) |
+| `KEEP_nD` | `KEEP_7D` | 7 | Days |
+| `KEEP_nW` | `KEEP_2W` | 14 | Weeks (×7) |
+| `KEEP_nM` | `KEEP_3M` | 90 | Months (×30) |
 
-### Proposed Solution
+### Rejected Formats (logs warning)
+- `KEEP60`, `KEEP7` - missing underscore
+- `KEEP_30` - missing time unit suffix
+- `KEEP_2Y` - year suffix not supported
 
-#### Phase 1: Pre-Exclude Search Filters
-Add configurable search-time exclusions:
-
-| Filter | Query Addition | Rationale | Default |
-|--------|---------------|-----------|---------|
-| Starred | `-is:starred` | User's explicit "important" marker | ON |
-| Important | `-is:important` | Gmail's auto-importance | OFF |
-| Categories | `category:X` / `-category:X` | Target low-value categories (promotions, social) | OFF |
-| Size | `smaller:{size}` | Large emails often have valuable attachments | OFF |
-| Attachments | `-has:attachment` | Attachments = effort = value | OFF |
-| Labels | `-label:X` | Exclude specific folders/labels | OFF |
-
-#### Phase 2: Decision Cache (SQLite)
-- Cache thread decisions (keep/delete with reason)
-- Skip re-evaluation of cached "keep" decisions
-- Invalidate on: keeper contacts change, KEEP_* labels change, retention expiration
-
-#### Phase 3: Gmail History API (Future)
-- Incremental processing using Gmail's change tracking
-- Only re-evaluate threads that changed since last run
-
-### Design Document
-Full design in: `docs/thread-caching-design.md`
-
-## Files Modified (Uncommitted)
+## Commits (Latest Session)
 
 ```
-M src/gmail_cleanup/cleanup_service.py
-M src/gmail_cleanup/gmail_client.py
-M src/gmail_cleanup/main.py
-M src/gmail_cleanup/models.py
-M tests/conftest.py
-M tests/test_cleanup_service.py
-M tests/test_models.py
+49599c3 Stricter KEEP label pattern and show protected thread count
+2f86546 Fix case-insensitive group lookup and KEEP label parsing
+ee36e00 Add search filters and thread decision caching
+24e44fe Initial implementation of gmail-auto-cleanup
 ```
 
 ## Next Steps
@@ -82,21 +69,24 @@ M tests/test_models.py
 5. [x] Add tests for query building
 6. [x] Implement Phase 2 SQLite cache
 7. [x] Add cache invalidation logic
-8. [ ] Test end-to-end with real Gmail account
-9. [ ] (Future) Phase 3: Gmail History API for incremental processing
+8. [x] Test end-to-end with real Gmail account (dry run successful)
+9. [ ] Run actual cleanup (remove --dry-run)
+10. [ ] (Future) Phase 3: Gmail History API for incremental processing
 
-## Key Decisions Made (2026-01-12)
+## Key Decisions Made
 
 1. **Default filter settings** - ALL filters OFF by default. User must explicitly enable.
 2. **Category filtering** - NOT implementing. Labels and keeper contact groups are the prime directive.
 3. **Cache storage location** - Config directory (alongside token.json)
-4. **Implementation order** - Phase 1 first (search filters), then Phase 2 (caching)
+4. **KEEP label format** - Strict format: KEEP_nD/W/M only. Old formats rejected with warning.
+5. **KEEP removal behavior** - If KEEP is removed, email becomes eligible for deletion on next run.
 
 ## Architecture Notes
 
-### Current Flow (with Cache - IMPLEMENTED)
+### Current Flow (with Cache)
 ```
 startup:
+    count_threads_with_label(KEEP) → log "500+ threads protected"
     _validate_cache() → check hashes → invalidate stale entries → prune old
 
 search_threads() → yields thread_id
