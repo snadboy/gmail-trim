@@ -76,23 +76,48 @@ class ThreadAddresses(BaseModel):
         return locations
 
 
-# Regex pattern for KEEP_nnn labels (1-999 days)
-KEEP_DAYS_PATTERN = re.compile(r"^KEEP_(\d{1,3})$", re.IGNORECASE)
+# Regex patterns for KEEP retention labels
+# Supports: KEEP_30, KEEP30, KEEP_7D, KEEP_3M, KEEP_2Y
+KEEP_DAYS_PATTERN = re.compile(
+    r"^KEEP_?(\d{1,3})(D|M|Y)?$",
+    re.IGNORECASE
+)
+
+# Multipliers for time unit suffixes
+TIME_UNIT_MULTIPLIERS = {
+    None: 1,    # No suffix = days
+    "d": 1,     # D = days
+    "m": 30,    # M = months (30 days)
+    "y": 365,   # Y = years (365 days)
+}
 
 
 def parse_keep_days_label(label_name: str) -> Optional[int]:
-    """Parse a KEEP_nnn label and return the number of days.
+    """Parse a KEEP retention label and return the number of days.
+
+    Supports various formats:
+    - KEEP_30, KEEP30: 30 days
+    - KEEP_7D, KEEP7D: 7 days
+    - KEEP_3M: 3 months (90 days)
+    - KEEP_2Y: 2 years (730 days)
 
     Args:
         label_name: Label name to parse
 
     Returns:
-        Number of days if valid KEEP_nnn label, None otherwise
+        Number of days if valid KEEP retention label, None otherwise
     """
     match = KEEP_DAYS_PATTERN.match(label_name)
     if match:
-        days = int(match.group(1))
-        if 1 <= days <= 999:
+        value = int(match.group(1))
+        unit = match.group(2)
+
+        # Get multiplier (lowercase for lookup, None if no unit)
+        unit_key = unit.lower() if unit else None
+        multiplier = TIME_UNIT_MULTIPLIERS.get(unit_key, 1)
+
+        days = value * multiplier
+        if 1 <= days <= 3650:  # Max ~10 years
             return days
     return None
 

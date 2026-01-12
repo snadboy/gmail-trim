@@ -11,6 +11,7 @@ from gmail_cleanup.models import (
     ThreadAddresses,
     ThreadInfo,
     ThreadStatus,
+    parse_keep_days_label,
 )
 
 
@@ -115,3 +116,63 @@ class TestRunStatistics:
         assert stats.threads_deleted == 0
         assert stats.threads_errored == 0
         assert stats.dry_run is False
+
+
+class TestParseKeepDaysLabel:
+    """Tests for parse_keep_days_label function."""
+
+    def test_basic_format_with_underscore(self):
+        """Test KEEP_30 format."""
+        assert parse_keep_days_label("KEEP_30") == 30
+        assert parse_keep_days_label("KEEP_7") == 7
+        assert parse_keep_days_label("KEEP_365") == 365
+
+    def test_basic_format_without_underscore(self):
+        """Test KEEP30 format (no underscore)."""
+        assert parse_keep_days_label("KEEP30") == 30
+        assert parse_keep_days_label("KEEP7") == 7
+        assert parse_keep_days_label("KEEP60") == 60
+
+    def test_days_suffix(self):
+        """Test KEEP_7D format (D for days)."""
+        assert parse_keep_days_label("KEEP_7D") == 7
+        assert parse_keep_days_label("KEEP_2D") == 2
+        assert parse_keep_days_label("KEEP_32D") == 32
+        assert parse_keep_days_label("KEEP7D") == 7
+
+    def test_months_suffix(self):
+        """Test KEEP_3M format (M for months = 30 days)."""
+        assert parse_keep_days_label("KEEP_3M") == 90  # 3 * 30
+        assert parse_keep_days_label("KEEP_1M") == 30
+        assert parse_keep_days_label("KEEP_6M") == 180
+        assert parse_keep_days_label("KEEP3M") == 90
+
+    def test_years_suffix(self):
+        """Test KEEP_2Y format (Y for years = 365 days)."""
+        assert parse_keep_days_label("KEEP_2Y") == 730  # 2 * 365
+        assert parse_keep_days_label("KEEP_1Y") == 365
+        assert parse_keep_days_label("KEEP2Y") == 730
+
+    def test_case_insensitive(self):
+        """Test that parsing is case-insensitive."""
+        assert parse_keep_days_label("keep_30") == 30
+        assert parse_keep_days_label("Keep_7D") == 7
+        assert parse_keep_days_label("KEEP_3m") == 90
+        assert parse_keep_days_label("keep_2y") == 730
+
+    def test_invalid_labels(self):
+        """Test that invalid labels return None."""
+        assert parse_keep_days_label("KEEP") is None  # No number
+        assert parse_keep_days_label("KEEP_") is None  # No number
+        assert parse_keep_days_label("KEEP_abc") is None  # Not a number
+        assert parse_keep_days_label("KEEP_30X") is None  # Invalid suffix
+        assert parse_keep_days_label("INBOX") is None  # Not a KEEP label
+        assert parse_keep_days_label("") is None  # Empty
+
+    def test_boundary_values(self):
+        """Test boundary values."""
+        assert parse_keep_days_label("KEEP_1") == 1  # Minimum
+        assert parse_keep_days_label("KEEP_999") == 999
+        assert parse_keep_days_label("KEEP_10Y") == 3650  # Max ~10 years
+        assert parse_keep_days_label("KEEP_0") is None  # Zero not allowed
+        assert parse_keep_days_label("KEEP_11Y") is None  # Exceeds max

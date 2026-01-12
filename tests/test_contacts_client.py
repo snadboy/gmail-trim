@@ -189,3 +189,56 @@ class TestContactsClient:
         # Should return cached value without API calls
         assert emails == {"cached@example.com"}
         contacts_client.service.contactGroups().list().execute.assert_not_called()
+
+    def test_get_group_by_name_case_insensitive(self, contacts_client):
+        """Test that group lookup is case-insensitive."""
+        contacts_client.service.contactGroups().list().execute.return_value = {
+            "contactGroups": [
+                {
+                    "resourceName": "contactGroups/123",
+                    "name": "KEEPER",
+                    "groupType": "USER_CONTACT_GROUP",
+                }
+            ]
+        }
+
+        # Should find "KEEPER" when searching for "keeper" (lowercase)
+        group = contacts_client.get_group_by_name("keeper")
+        assert group.name == "KEEPER"
+        assert group.resource_name == "contactGroups/123"
+
+        # Should also work with exact case
+        group = contacts_client.get_group_by_name("KEEPER")
+        assert group.name == "KEEPER"
+
+        # Should also work with mixed case
+        group = contacts_client.get_group_by_name("Keeper")
+        assert group.name == "KEEPER"
+
+    def test_get_group_member_emails_case_insensitive(self, contacts_client):
+        """Test that member email lookup is case-insensitive for group name."""
+        contacts_client.service.contactGroups().list().execute.return_value = {
+            "contactGroups": [
+                {
+                    "resourceName": "contactGroups/123",
+                    "name": "KEEPER",
+                    "groupType": "USER_CONTACT_GROUP",
+                }
+            ]
+        }
+
+        contacts_client.service.contactGroups().get().execute.return_value = {
+            "resourceName": "contactGroups/123",
+            "name": "KEEPER",
+            "memberResourceNames": ["people/person1"],
+        }
+
+        contacts_client.service.people().getBatchGet().execute.return_value = {
+            "responses": [
+                {"person": {"emailAddresses": [{"value": "test@example.com"}]}}
+            ]
+        }
+
+        # Should work with lowercase group name
+        emails = contacts_client.get_group_member_emails("keeper")
+        assert "test@example.com" in emails

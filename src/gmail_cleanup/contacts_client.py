@@ -60,7 +60,8 @@ class ContactsClient:
                 )
             )
 
-        self._groups_cache = {g.name: g for g in groups}
+        # Use lowercase keys for case-insensitive lookup
+        self._groups_cache = {g.name.lower(): g for g in groups}
         logger.debug("Loaded contact groups", count=len(groups))
         return groups
 
@@ -80,10 +81,12 @@ class ContactsClient:
         if self._groups_cache is None:
             self.list_contact_groups()
 
-        if group_name not in self._groups_cache:
+        # Case-insensitive lookup
+        group_key = group_name.lower()
+        if group_key not in self._groups_cache:
             raise ContactGroupNotFoundError(group_name)
 
-        return self._groups_cache[group_name]
+        return self._groups_cache[group_key]
 
     def get_group_member_emails(self, group_name: str) -> Set[str]:
         """Get all email addresses for members of a contact group.
