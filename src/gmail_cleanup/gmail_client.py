@@ -154,6 +154,26 @@ class GmailClient:
             raise LabelNotFoundError(label_name)
         return labels[label_name]
 
+    def count_threads_with_label(self, label_name: str) -> int:
+        """Count threads that have a specific label.
+
+        Args:
+            label_name: Name of the label to count
+
+        Returns:
+            Number of threads with the label (capped at 500 for performance)
+        """
+        query = f"label:{label_name}"
+        result = self._execute_with_retry(
+            self.service.users().threads().list(
+                userId="me",
+                q=query,
+                maxResults=500,
+            )
+        )
+        threads = result.get("threads", [])
+        return len(threads)
+
     def search_threads(
         self,
         days_threshold: int,

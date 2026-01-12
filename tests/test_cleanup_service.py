@@ -19,6 +19,7 @@ class TestCleanupService:
         client = MagicMock()
         client.get_labels.return_value = {"keep": "Label_123", "INBOX": "INBOX"}
         client.verify_label_exists.return_value = "Label_123"
+        client.count_threads_with_label.return_value = 42  # Mock KEEP-protected count
         return client
 
     @pytest.fixture

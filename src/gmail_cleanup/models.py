@@ -76,30 +76,32 @@ class ThreadAddresses(BaseModel):
         return locations
 
 
-# Regex patterns for KEEP retention labels
-# Supports: KEEP_30, KEEP30, KEEP_7D, KEEP_3M, KEEP_2Y
+# Regex pattern for KEEP retention labels
+# Only accepts: KEEP_nD (days), KEEP_nW (weeks), KEEP_nM (months)
+# Requires underscore and time unit suffix
 KEEP_DAYS_PATTERN = re.compile(
-    r"^KEEP_?(\d{1,3})(D|M|Y)?$",
+    r"^KEEP_(\d{1,3})(D|W|M)$",
     re.IGNORECASE
 )
 
+# Pattern to detect any KEEP-like label (for logging unrecognized ones)
+KEEP_LIKE_PATTERN = re.compile(r"^KEEP[_\d]", re.IGNORECASE)
+
 # Multipliers for time unit suffixes
 TIME_UNIT_MULTIPLIERS = {
-    None: 1,    # No suffix = days
     "d": 1,     # D = days
+    "w": 7,     # W = weeks (7 days)
     "m": 30,    # M = months (30 days)
-    "y": 365,   # Y = years (365 days)
 }
 
 
 def parse_keep_days_label(label_name: str) -> Optional[int]:
     """Parse a KEEP retention label and return the number of days.
 
-    Supports various formats:
-    - KEEP_30, KEEP30: 30 days
-    - KEEP_7D, KEEP7D: 7 days
+    Only accepts strict format: KEEP_nD, KEEP_nW, KEEP_nM
+    - KEEP_7D: 7 days
+    - KEEP_2W: 2 weeks (14 days)
     - KEEP_3M: 3 months (90 days)
-    - KEEP_2Y: 2 years (730 days)
 
     Args:
         label_name: Label name to parse
@@ -110,16 +112,42 @@ def parse_keep_days_label(label_name: str) -> Optional[int]:
     match = KEEP_DAYS_PATTERN.match(label_name)
     if match:
         value = int(match.group(1))
-        unit = match.group(2)
+        unit = match.group(2).lower()
 
-        # Get multiplier (lowercase for lookup, None if no unit)
-        unit_key = unit.lower() if unit else None
-        multiplier = TIME_UNIT_MULTIPLIERS.get(unit_key, 1)
-
+        multiplier = TIME_UNIT_MULTIPLIERS.get(unit, 1)
         days = value * multiplier
+
         if 1 <= days <= 3650:  # Max ~10 years
             return days
     return None
+
+
+def is_unrecognized_keep_label(label_name: str) -> bool:
+    """Check if a label looks like a KEEP label but isn't recognized.
+
+    Used to log warnings for labels like KEEP60, KEEP_2Y, etc.
+
+    Args:
+        label_name: Label name to check
+
+    Returns:
+        True if label looks like KEEP* but isn't the main KEEP label
+        and isn't a valid retention label
+    """
+    # Exact "KEEP" is the main label, not unrecognized
+    if label_name.upper() == "KEEP":
+        return False
+
+    # Check if it looks like a KEEP label
+    if not KEEP_LIKE_PATTERN.match(label_name):
+        return False
+
+    # If it matches our valid pattern, it's recognized
+    if KEEP_DAYS_PATTERN.match(label_name):
+        return False
+
+    # Looks like KEEP* but doesn't match valid patterns
+    return True
 
 
 class ThreadInfo(BaseModel):

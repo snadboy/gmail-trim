@@ -26,6 +26,7 @@ from gmail_cleanup.models import (
     ThreadInfo,
     ThreadStatus,
     WebhookPayload,
+    is_unrecognized_keep_label,
     parse_keep_days_label,
 )
 
@@ -97,9 +98,15 @@ class CleanupService:
                 cache_enabled=self._cache is not None,
             )
 
-            # Verify keep label exists
+            # Verify keep label exists and count protected threads
             self.gmail.verify_label_exists(self.settings.keep_label)
-            logger.info("Verified keep label exists", label=self.settings.keep_label)
+            keep_count = self.gmail.count_threads_with_label(self.settings.keep_label)
+            count_display = f"{keep_count}+" if keep_count >= 500 else str(keep_count)
+            logger.info(
+                "Threads protected by KEEP label (excluded from search)",
+                label=self.settings.keep_label,
+                thread_count=count_display,
+            )
 
             # Load keeper emails
             self._load_keeper_emails()
@@ -429,7 +436,7 @@ class CleanupService:
     def _check_keep_days_labels(
         self, thread_info: ThreadInfo
     ) -> Optional[Tuple[str, int]]:
-        """Check for KEEP_nnn labels and return the longest retention.
+        """Check for KEEP_nD/W/M labels and return the longest retention.
 
         Args:
             thread_info: Thread information
@@ -445,6 +452,13 @@ class CleanupService:
             if days is not None and days > max_days:
                 max_days = days
                 max_label = label_name
+            elif is_unrecognized_keep_label(label_name):
+                logger.warning(
+                    "Unrecognized KEEP label format",
+                    label=label_name,
+                    thread_id=thread_info.id,
+                    hint="Use KEEP_nD, KEEP_nW, or KEEP_nM format",
+                )
 
         if max_label:
             return (max_label, max_days)

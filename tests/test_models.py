@@ -11,6 +11,7 @@ from gmail_cleanup.models import (
     ThreadAddresses,
     ThreadInfo,
     ThreadStatus,
+    is_unrecognized_keep_label,
     parse_keep_days_label,
 )
 
@@ -121,48 +122,50 @@ class TestRunStatistics:
 class TestParseKeepDaysLabel:
     """Tests for parse_keep_days_label function."""
 
-    def test_basic_format_with_underscore(self):
-        """Test KEEP_30 format."""
-        assert parse_keep_days_label("KEEP_30") == 30
-        assert parse_keep_days_label("KEEP_7") == 7
-        assert parse_keep_days_label("KEEP_365") == 365
-
-    def test_basic_format_without_underscore(self):
-        """Test KEEP30 format (no underscore)."""
-        assert parse_keep_days_label("KEEP30") == 30
-        assert parse_keep_days_label("KEEP7") == 7
-        assert parse_keep_days_label("KEEP60") == 60
-
     def test_days_suffix(self):
-        """Test KEEP_7D format (D for days)."""
+        """Test KEEP_nD format (D for days)."""
         assert parse_keep_days_label("KEEP_7D") == 7
         assert parse_keep_days_label("KEEP_2D") == 2
         assert parse_keep_days_label("KEEP_32D") == 32
-        assert parse_keep_days_label("KEEP7D") == 7
+        assert parse_keep_days_label("KEEP_365D") == 365
+
+    def test_weeks_suffix(self):
+        """Test KEEP_nW format (W for weeks = 7 days)."""
+        assert parse_keep_days_label("KEEP_1W") == 7
+        assert parse_keep_days_label("KEEP_2W") == 14
+        assert parse_keep_days_label("KEEP_4W") == 28
+        assert parse_keep_days_label("KEEP_52W") == 364
 
     def test_months_suffix(self):
-        """Test KEEP_3M format (M for months = 30 days)."""
+        """Test KEEP_nM format (M for months = 30 days)."""
         assert parse_keep_days_label("KEEP_3M") == 90  # 3 * 30
         assert parse_keep_days_label("KEEP_1M") == 30
         assert parse_keep_days_label("KEEP_6M") == 180
-        assert parse_keep_days_label("KEEP3M") == 90
-
-    def test_years_suffix(self):
-        """Test KEEP_2Y format (Y for years = 365 days)."""
-        assert parse_keep_days_label("KEEP_2Y") == 730  # 2 * 365
-        assert parse_keep_days_label("KEEP_1Y") == 365
-        assert parse_keep_days_label("KEEP2Y") == 730
+        assert parse_keep_days_label("KEEP_12M") == 360
 
     def test_case_insensitive(self):
         """Test that parsing is case-insensitive."""
-        assert parse_keep_days_label("keep_30") == 30
-        assert parse_keep_days_label("Keep_7D") == 7
+        assert parse_keep_days_label("keep_7d") == 7
+        assert parse_keep_days_label("Keep_2W") == 14
         assert parse_keep_days_label("KEEP_3m") == 90
-        assert parse_keep_days_label("keep_2y") == 730
+
+    def test_rejected_formats(self):
+        """Test that old/invalid formats are rejected."""
+        # No underscore - rejected
+        assert parse_keep_days_label("KEEP30") is None
+        assert parse_keep_days_label("KEEP7") is None
+        assert parse_keep_days_label("KEEP60") is None
+        assert parse_keep_days_label("KEEP7D") is None
+        # No suffix - rejected
+        assert parse_keep_days_label("KEEP_30") is None
+        assert parse_keep_days_label("KEEP_7") is None
+        # Year suffix - rejected
+        assert parse_keep_days_label("KEEP_2Y") is None
+        assert parse_keep_days_label("KEEP_1Y") is None
 
     def test_invalid_labels(self):
         """Test that invalid labels return None."""
-        assert parse_keep_days_label("KEEP") is None  # No number
+        assert parse_keep_days_label("KEEP") is None  # Main keep label
         assert parse_keep_days_label("KEEP_") is None  # No number
         assert parse_keep_days_label("KEEP_abc") is None  # Not a number
         assert parse_keep_days_label("KEEP_30X") is None  # Invalid suffix
@@ -171,8 +174,41 @@ class TestParseKeepDaysLabel:
 
     def test_boundary_values(self):
         """Test boundary values."""
-        assert parse_keep_days_label("KEEP_1") == 1  # Minimum
-        assert parse_keep_days_label("KEEP_999") == 999
-        assert parse_keep_days_label("KEEP_10Y") == 3650  # Max ~10 years
-        assert parse_keep_days_label("KEEP_0") is None  # Zero not allowed
-        assert parse_keep_days_label("KEEP_11Y") is None  # Exceeds max
+        assert parse_keep_days_label("KEEP_1D") == 1  # Minimum
+        assert parse_keep_days_label("KEEP_999D") == 999
+        assert parse_keep_days_label("KEEP_121M") == 3630  # Near max
+        assert parse_keep_days_label("KEEP_0D") is None  # Zero not allowed
+
+
+class TestIsUnrecognizedKeepLabel:
+    """Tests for is_unrecognized_keep_label function."""
+
+    def test_main_keep_label_not_unrecognized(self):
+        """Test that main KEEP label is not flagged."""
+        assert is_unrecognized_keep_label("KEEP") is False
+        assert is_unrecognized_keep_label("keep") is False
+
+    def test_valid_retention_labels_not_unrecognized(self):
+        """Test that valid retention labels are not flagged."""
+        assert is_unrecognized_keep_label("KEEP_7D") is False
+        assert is_unrecognized_keep_label("KEEP_2W") is False
+        assert is_unrecognized_keep_label("KEEP_3M") is False
+
+    def test_old_formats_are_unrecognized(self):
+        """Test that old/invalid KEEP formats are flagged."""
+        # No underscore
+        assert is_unrecognized_keep_label("KEEP30") is True
+        assert is_unrecognized_keep_label("KEEP7") is True
+        assert is_unrecognized_keep_label("KEEP60") is True
+        # No suffix
+        assert is_unrecognized_keep_label("KEEP_30") is True
+        assert is_unrecognized_keep_label("KEEP_7") is True
+        # Year suffix
+        assert is_unrecognized_keep_label("KEEP_2Y") is True
+
+    def test_non_keep_labels_not_unrecognized(self):
+        """Test that non-KEEP labels are not flagged."""
+        assert is_unrecognized_keep_label("INBOX") is False
+        assert is_unrecognized_keep_label("IMPORTANT") is False
+        assert is_unrecognized_keep_label("KEEPER") is False  # Different label
+        assert is_unrecognized_keep_label("") is False
