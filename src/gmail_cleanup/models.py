@@ -201,6 +201,7 @@ class RunStatistics(BaseModel):
     completed_at: Optional[datetime] = None
     threads_scanned: int = 0
     threads_skipped_cached: int = 0  # Skipped due to cache hit
+    threads_skipped_too_new: int = 0  # Skipped because not old enough
     threads_preserved_by_label: int = 0
     threads_preserved_by_label_days: int = 0  # Preserved by KEEP_nnn
     threads_preserved_by_contact: int = 0

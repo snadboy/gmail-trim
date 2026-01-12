@@ -40,6 +40,9 @@ htmlcov/
 # Credentials (never commit these!)
 credentials.json
 token.json
+
+# User-specific config (use config.example.yaml as template)
+config/config.yaml
 *.pem
 *.key
 

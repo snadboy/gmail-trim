@@ -322,6 +322,8 @@ def _print_summary(stats):
         table.add_row("Duration", f"{stats.duration_seconds:.1f}s")
 
     table.add_row("Threads Scanned", str(stats.threads_scanned))
+    if stats.threads_skipped_too_new > 0:
+        table.add_row("Skipped (Too New)", f"[yellow]{stats.threads_skipped_too_new}[/yellow]")
     table.add_row("Threads Deleted", str(stats.threads_deleted))
     table.add_row("Preserved (KEEP Label)", str(stats.threads_preserved_by_label))
     table.add_row("Preserved (KEEP_nnn)", str(stats.threads_preserved_by_label_days))

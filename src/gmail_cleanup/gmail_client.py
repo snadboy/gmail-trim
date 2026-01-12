@@ -280,24 +280,27 @@ class GmailClient:
                 status=ThreadStatus.ERROR,
             )
 
-        # Extract info from first message
+        # Extract subject from first message
         first_msg = messages[0]
-        headers = {
+        first_headers = {
             h["name"].lower(): h["value"]
             for h in first_msg.get("payload", {}).get("headers", [])
         }
+        subject = first_headers.get("subject", "(no subject)")
 
-        # Get subject
-        subject = headers.get("subject", "(no subject)")
-
-        # Get date
-        date_str = headers.get("date", "")
+        # Get date from LAST message (newest) for aging purposes
+        last_msg = messages[-1]
+        last_headers = {
+            h["name"].lower(): h["value"]
+            for h in last_msg.get("payload", {}).get("headers", [])
+        }
+        date_str = last_headers.get("date", "")
         try:
             parsed = email.utils.parsedate_to_datetime(date_str)
             date = parsed
         except Exception:
             # Fall back to internal date
-            internal_date = int(first_msg.get("internalDate", 0)) / 1000
+            internal_date = int(last_msg.get("internalDate", 0)) / 1000
             date = datetime.fromtimestamp(internal_date)
 
         # Get labels (IDs) - collect from all messages

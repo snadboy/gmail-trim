@@ -309,6 +309,24 @@ class CleanupService:
                 thread_info = self.gmail.get_thread_info(thread_id)
                 stats.threads_scanned += 1
 
+                # Verify thread is at least days_threshold days old
+                now = datetime.now(timezone.utc)
+                thread_date = thread_info.date
+                if thread_date.tzinfo is None:
+                    # Assume UTC if no timezone
+                    thread_date = thread_date.replace(tzinfo=timezone.utc)
+                age_days = (now - thread_date).days
+                if age_days < self.settings.days_threshold:
+                    stats.threads_skipped_too_new += 1
+                    logger.warning(
+                        "Thread skipped (not old enough)",
+                        thread_id=thread_id,
+                        age_days=age_days,
+                        threshold=self.settings.days_threshold,
+                        date=thread_info.date.isoformat(),
+                    )
+                    continue
+
                 # Determine if thread should be preserved
                 status = self._determine_status(thread_info)
                 thread_info.status = status
@@ -472,12 +490,20 @@ class CleanupService:
             stats: Statistics to update
         """
         if self.settings.dry_run:
+            from_addrs = list(thread_info.addresses.from_addresses)[:3]
+            # Get human-readable labels (filter out internal ones)
+            display_labels = [
+                lbl for lbl in thread_info.label_names
+                if not lbl.startswith("CATEGORY_")
+            ][:5]
             logger.info(
                 "Would delete thread (dry run)",
                 thread_id=thread_info.id,
                 subject=thread_info.subject,
                 date=thread_info.date.isoformat(),
                 message_count=thread_info.message_count,
+                from_addresses=from_addrs,
+                labels=display_labels,
             )
             stats.threads_deleted += 1
             return
@@ -537,6 +563,7 @@ class CleanupService:
             "Progress",
             scanned=stats.threads_scanned,
             skipped_cached=stats.threads_skipped_cached,
+            skipped_too_new=stats.threads_skipped_too_new,
             deleted=stats.threads_deleted,
             preserved_label=stats.threads_preserved_by_label,
             preserved_label_days=stats.threads_preserved_by_label_days,
@@ -553,6 +580,7 @@ class CleanupService:
             duration_seconds=stats.duration_seconds,
             threads_scanned=stats.threads_scanned,
             threads_skipped_cached=stats.threads_skipped_cached,
+            threads_skipped_too_new=stats.threads_skipped_too_new,
             threads_deleted=stats.threads_deleted,
             threads_preserved_by_label=stats.threads_preserved_by_label,
             threads_preserved_by_label_days=stats.threads_preserved_by_label_days,
