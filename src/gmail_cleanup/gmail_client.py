@@ -32,6 +32,7 @@ def build_search_query(
     max_email_size: Optional[str] = None,
     exclude_labels: Optional[List[str]] = None,
     include_only_labels: Optional[List[str]] = None,
+    keep_days_labels: Optional[dict] = None,
 ) -> str:
     """Build Gmail search query with all exclusions.
 
@@ -44,41 +45,40 @@ def build_search_query(
         max_email_size: Only process emails smaller than this (e.g., '5M')
         exclude_labels: Additional labels to exclude
         include_only_labels: If set, only process emails with these labels
+        keep_days_labels: Dict mapping KEEP_* label names to retention days.
+            If provided, builds compound query where each label has its own
+            age threshold. E.g., {"KEEP_7D": 7, "KEEP_1M": 30}
 
     Returns:
         Gmail search query string
     """
-    parts = [f"older_than:{days_threshold}d"]
+    # Build common exclusions that apply to all parts of the query
+    common_exclusions = []
+    common_exclusions.append("-in:trash")
+    common_exclusions.append("-in:spam")
 
-    # Core exclusions (always applied)
-    parts.append(f"-label:{keep_label}")
-    parts.append("-in:trash")
-    parts.append("-in:spam")
-
-    # Optional exclusions based on settings
     if exclude_starred:
-        parts.append("-is:starred")
+        common_exclusions.append("-is:starred")
 
     if exclude_important:
-        parts.append("-is:important")
+        common_exclusions.append("-is:important")
 
     if exclude_with_attachments:
-        parts.append("-has:attachment")
+        common_exclusions.append("-has:attachment")
 
     if max_email_size:
-        parts.append(f"smaller:{max_email_size}")
+        common_exclusions.append(f"smaller:{max_email_size}")
 
-    # Label-based filtering
     if exclude_labels:
         for label in exclude_labels:
-            # Handle labels with spaces by quoting
             if " " in label:
-                parts.append(f'-label:"{label}"')
+                common_exclusions.append(f'-label:"{label}"')
             else:
-                parts.append(f"-label:{label}")
+                common_exclusions.append(f"-label:{label}")
 
+    # Build include_only clause if specified
+    include_clause = ""
     if include_only_labels:
-        # Build OR clause for included labels
         label_clauses = []
         for label in include_only_labels:
             if " " in label:
@@ -86,9 +86,58 @@ def build_search_query(
             else:
                 label_clauses.append(f"label:{label}")
         if label_clauses:
-            parts.append(f"({' OR '.join(label_clauses)})")
+            include_clause = f" ({' OR '.join(label_clauses)})"
 
-    return " ".join(parts)
+    common_str = " ".join(common_exclusions)
+
+    # If no keep_days_labels, use simple query (backward compatible)
+    if not keep_days_labels:
+        parts = [f"older_than:{days_threshold}d"]
+        parts.append(f"-label:{keep_label}")
+        parts.extend(common_exclusions)
+        if include_clause:
+            parts.append(include_clause.strip())
+        return " ".join(parts)
+
+    # Build compound OR query for dynamic KEEP_* label retention
+    # Structure:
+    # (older_than:30d -label:KEEP -label:KEEP_7D -label:KEEP_14D ...)
+    # OR (older_than:7d label:KEEP_7D)
+    # OR (older_than:14d label:KEEP_14D)
+    # ...
+
+    # Part 1: Base query - emails without any KEEP* labels
+    base_parts = [f"older_than:{days_threshold}d"]
+    base_parts.append(f"-label:{keep_label}")
+    # Exclude all KEEP_* labels from base query
+    for label_name in keep_days_labels.keys():
+        if " " in label_name:
+            base_parts.append(f'-label:"{label_name}"')
+        else:
+            base_parts.append(f"-label:{label_name}")
+    base_parts.append(common_str)
+    if include_clause:
+        base_parts.append(include_clause.strip())
+    base_query = f"({' '.join(base_parts)})"
+
+    # Part 2: Individual KEEP_* label queries with their specific age thresholds
+    label_queries = []
+    for label_name, retention_days in keep_days_labels.items():
+        # This finds emails WITH this label that are PAST their retention period
+        if " " in label_name:
+            label_clause = f'label:"{label_name}"'
+        else:
+            label_clause = f"label:{label_name}"
+        # older_than uses > (strictly greater), so retention_days finds emails older than retention
+        label_query_parts = [f"older_than:{retention_days}d", label_clause]
+        label_query_parts.append(common_str)
+        if include_clause:
+            label_query_parts.append(include_clause.strip())
+        label_queries.append(f"({' '.join(label_query_parts)})")
+
+    # Combine with OR
+    all_queries = [base_query] + label_queries
+    return " OR ".join(all_queries)
 
 
 class GmailClient:
@@ -186,6 +235,7 @@ class GmailClient:
         max_email_size: Optional[str] = None,
         exclude_labels: Optional[List[str]] = None,
         include_only_labels: Optional[List[str]] = None,
+        keep_days_labels: Optional[dict] = None,
     ) -> Iterator[str]:
         """Search for threads matching cleanup criteria.
 
@@ -200,6 +250,9 @@ class GmailClient:
             max_email_size: Only process emails smaller than this (e.g., '5M')
             exclude_labels: Additional labels to exclude
             include_only_labels: If set, only process emails with these labels
+            keep_days_labels: Dict mapping KEEP_* label names to retention days.
+                If provided, builds compound query where each label has its own
+                age threshold for absolute retention from email date.
 
         Yields:
             Thread IDs matching the search criteria
@@ -214,6 +267,7 @@ class GmailClient:
             max_email_size=max_email_size,
             exclude_labels=exclude_labels,
             include_only_labels=include_only_labels,
+            keep_days_labels=keep_days_labels,
         )
         logger.info("Searching threads", query=query)
 

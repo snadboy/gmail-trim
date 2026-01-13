@@ -126,6 +126,75 @@ class TestBuildSearchQuery:
         )
         assert query == "older_than:30d -label:keep -in:trash -in:spam"
 
+    def test_keep_days_labels_single(self):
+        """Test compound query with a single KEEP_* label."""
+        query = build_search_query(
+            days_threshold=30,
+            keep_label="KEEP",
+            keep_days_labels={"KEEP_7D": 7},
+        )
+        # Should have OR structure
+        assert " OR " in query
+        # Base query excludes KEEP_7D
+        assert "(older_than:30d -label:KEEP -label:KEEP_7D" in query
+        # KEEP_7D specific query
+        assert "(older_than:7d label:KEEP_7D" in query
+
+    def test_keep_days_labels_multiple(self):
+        """Test compound query with multiple KEEP_* labels."""
+        query = build_search_query(
+            days_threshold=30,
+            keep_label="KEEP",
+            keep_days_labels={"KEEP_7D": 7, "KEEP_14D": 14, "KEEP_1M": 30},
+        )
+        # Should have three OR clauses (base + 3 labels)
+        assert query.count(" OR ") == 3
+        # Base query excludes all KEEP_* labels
+        assert "-label:KEEP_7D" in query
+        assert "-label:KEEP_14D" in query
+        assert "-label:KEEP_1M" in query
+        # Each label has its own age threshold
+        assert "older_than:7d label:KEEP_7D" in query
+        assert "older_than:14d label:KEEP_14D" in query
+        assert "older_than:30d label:KEEP_1M" in query
+
+    def test_keep_days_labels_with_common_exclusions(self):
+        """Test that common exclusions apply to all query parts."""
+        query = build_search_query(
+            days_threshold=30,
+            keep_label="KEEP",
+            keep_days_labels={"KEEP_7D": 7},
+            exclude_starred=True,
+        )
+        # -is:starred should appear in both parts
+        parts = query.split(" OR ")
+        assert len(parts) == 2
+        for part in parts:
+            assert "-in:trash" in part
+            assert "-in:spam" in part
+            assert "-is:starred" in part
+
+    def test_keep_days_labels_empty_dict(self):
+        """Test that empty keep_days_labels behaves like no labels."""
+        query = build_search_query(
+            days_threshold=30,
+            keep_label="KEEP",
+            keep_days_labels={},
+        )
+        # Should be simple query without OR
+        assert " OR " not in query
+        assert query == "older_than:30d -label:KEEP -in:trash -in:spam"
+
+    def test_keep_days_labels_with_label_spaces(self):
+        """Test KEEP_* labels with spaces are quoted."""
+        query = build_search_query(
+            days_threshold=30,
+            keep_label="KEEP",
+            keep_days_labels={"KEEP 7D": 7},
+        )
+        assert '-label:"KEEP 7D"' in query
+        assert 'label:"KEEP 7D"' in query
+
 
 class TestGmailClient:
     """Tests for GmailClient class."""

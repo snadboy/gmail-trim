@@ -8,6 +8,68 @@ from typing import Optional
 
 import structlog
 
+# Shared processors used for structlog
+_shared_processors = [
+    structlog.contextvars.merge_contextvars,
+    structlog.stdlib.add_log_level,
+    structlog.stdlib.add_logger_name,
+    structlog.stdlib.ExtraAdder(),
+    structlog.processors.TimeStamper(fmt="iso"),
+]
+
+# Default text renderer
+_default_renderer = structlog.dev.ConsoleRenderer(colors=sys.stderr.isatty())
+
+
+def _create_formatter(renderer=None):
+    """Create a ProcessorFormatter with the given renderer."""
+    if renderer is None:
+        renderer = _default_renderer
+    return structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=_shared_processors,
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            renderer,
+        ],
+    )
+
+
+def _setup_initial_logging():
+    """Set up basic logging at module load time.
+
+    This ensures structlog uses stdlib logging from the start,
+    so loggers created before configure_logging() is called
+    will still work properly.
+    """
+    # Suppress noisy HTTP library logs
+    logging.getLogger("googleapiclient.discovery_cache").setLevel(logging.ERROR)
+    logging.getLogger("googleapiclient.discovery").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+    # Set up a basic stderr handler
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(_create_formatter())
+
+    # Configure root logger with default DEBUG level (will be filtered by handler)
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.DEBUG)
+    root_logger.addHandler(handler)
+
+    # Configure structlog to use stdlib
+    structlog.configure(
+        processors=_shared_processors + [
+            structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
+        ],
+        wrapper_class=structlog.stdlib.BoundLogger,
+        context_class=dict,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+
+
+# Set up initial logging at module load time
+_setup_initial_logging()
+
 
 def configure_logging(
     level: str = "INFO",
@@ -28,11 +90,25 @@ def configure_logging(
     Returns:
         Configured structlog logger
     """
+    # Determine log level
+    log_level = getattr(logging, level.upper())
+
+    # Determine renderer based on format
+    if log_format == "json":
+        renderer = structlog.processors.JSONRenderer()
+    else:
+        renderer = structlog.dev.ConsoleRenderer(colors=sys.stderr.isatty())
+
+    # Create formatter
+    formatter = _create_formatter(renderer)
+
     # Set up handlers
     handlers: list[logging.Handler] = []
 
     # Console handler (stderr)
     console_handler = logging.StreamHandler(sys.stderr)
+    console_handler.setLevel(log_level)
+    console_handler.setFormatter(formatter)
     handlers.append(console_handler)
 
     # File handler if specified
@@ -43,45 +119,19 @@ def configure_logging(
             maxBytes=max_size,
             backupCount=backup_count,
         )
+        file_handler.setLevel(log_level)
+        file_handler.setFormatter(formatter)
         handlers.append(file_handler)
 
-    # Configure standard logging
-    logging.basicConfig(
-        format="%(message)s",
-        level=getattr(logging, level.upper()),
-        handlers=handlers,
-        force=True,
-    )
-
-    # Configure structlog processors
-    shared_processors: list[structlog.typing.Processor] = [
-        structlog.contextvars.merge_contextvars,
-        structlog.processors.add_log_level,
-        structlog.processors.TimeStamper(fmt="iso"),
-        structlog.stdlib.add_logger_name,
-    ]
-
-    if log_format == "json":
-        # JSON output
-        processors = shared_processors + [
-            structlog.processors.format_exc_info,
-            structlog.processors.JSONRenderer(),
-        ]
-    else:
-        # Human-readable text output
-        processors = shared_processors + [
-            structlog.dev.ConsoleRenderer(colors=sys.stderr.isatty()),
-        ]
-
-    structlog.configure(
-        processors=processors,
-        wrapper_class=structlog.make_filtering_bound_logger(
-            getattr(logging, level.upper())
-        ),
-        context_class=dict,
-        logger_factory=structlog.PrintLoggerFactory(),
-        cache_logger_on_first_use=True,
-    )
+    # Reconfigure root logger with new handlers
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.DEBUG)  # Allow all; filter at handler level
+    # Remove existing handlers
+    for handler in root_logger.handlers[:]:
+        root_logger.removeHandler(handler)
+    # Add our handlers
+    for handler in handlers:
+        root_logger.addHandler(handler)
 
     return structlog.get_logger()
 

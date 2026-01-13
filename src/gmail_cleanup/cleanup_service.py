@@ -53,6 +53,7 @@ class CleanupService:
         self.contacts = contacts_client
         self.settings = settings
         self._keeper_emails: Optional[Set[str]] = None
+        self._keep_days_labels: Optional[dict] = None  # {label_name: retention_days}
         self._shutdown_requested = False
         self._start_time: Optional[float] = None
         self._cache: Optional[ThreadCache] = None
@@ -111,6 +112,9 @@ class CleanupService:
             # Load keeper emails
             self._load_keeper_emails()
 
+            # Discover KEEP_* labels for dynamic retention
+            self._discover_keep_days_labels()
+
             # Validate cache and handle invalidation
             self._validate_cache()
 
@@ -156,6 +160,29 @@ class CleanupService:
             count=len(self._keeper_emails),
             sample=list(self._keeper_emails)[:3] if self._keeper_emails else [],
         )
+
+    def _discover_keep_days_labels(self) -> None:
+        """Discover KEEP_* labels and their retention periods.
+
+        Scans all Gmail labels for KEEP_nD/W/M patterns and builds a mapping
+        of label names to retention days. This enables the compound query to
+        handle each KEEP_* label with its own age threshold.
+        """
+        all_labels = self.gmail.get_labels()
+        self._keep_days_labels = {}
+
+        for label_name in all_labels.keys():
+            days = parse_keep_days_label(label_name)
+            if days is not None:
+                self._keep_days_labels[label_name] = days
+
+        if self._keep_days_labels:
+            logger.info(
+                "Discovered KEEP_* labels for dynamic retention",
+                labels=self._keep_days_labels,
+            )
+        else:
+            logger.info("No KEEP_* labels discovered")
 
     def _validate_cache(self) -> None:
         """Validate cache and invalidate stale entries."""
@@ -291,6 +318,7 @@ class CleanupService:
             max_email_size=self.settings.max_email_size,
             exclude_labels=self.settings.exclude_labels,
             include_only_labels=self.settings.include_only_labels,
+            keep_days_labels=self._keep_days_labels,
         )
 
         for thread_id in thread_ids:
@@ -309,20 +337,33 @@ class CleanupService:
                 thread_info = self.gmail.get_thread_info(thread_id)
                 stats.threads_scanned += 1
 
-                # Verify thread is at least days_threshold days old
+                # Verify thread meets the appropriate age threshold
+                # For threads with KEEP_* labels, use their retention period
+                # For threads without, use the global days_threshold
                 now = datetime.now(timezone.utc)
                 thread_date = thread_info.date
                 if thread_date.tzinfo is None:
                     # Assume UTC if no timezone
                     thread_date = thread_date.replace(tzinfo=timezone.utc)
                 age_days = (now - thread_date).days
-                if age_days < self.settings.days_threshold:
+
+                # Determine the minimum age threshold for this thread
+                min_threshold = self.settings.days_threshold
+                if self._keep_days_labels:
+                    # Check if thread has any KEEP_* labels
+                    for label_name in thread_info.label_names:
+                        if label_name in self._keep_days_labels:
+                            # Use the label's retention period as threshold
+                            label_days = self._keep_days_labels[label_name]
+                            min_threshold = min(min_threshold, label_days)
+
+                if age_days < min_threshold:
                     stats.threads_skipped_too_new += 1
                     logger.warning(
                         "Thread skipped (not old enough)",
                         thread_id=thread_id,
                         age_days=age_days,
-                        threshold=self.settings.days_threshold,
+                        threshold=min_threshold,
                         date=thread_info.date.isoformat(),
                     )
                     continue
