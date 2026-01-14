@@ -61,6 +61,14 @@ def run(
         "-c",
         help="Path to YAML configuration file.",
     ),
+    days: Optional[int] = typer.Option(
+        None,
+        "--days",
+        "-d",
+        help="Minimum days to keep emails (overrides config days_threshold).",
+        min=1,
+        max=365,
+    ),
     verbose: bool = typer.Option(
         False,
         "--verbose",
@@ -86,6 +94,8 @@ def run(
         # Override with CLI options
         if dry_run is not None:
             settings.dry_run = dry_run
+        if days is not None:
+            settings.days_threshold = days
         if verbose:
             settings.log_level = "DEBUG"
         if credentials:
