@@ -442,7 +442,7 @@ class CleanupService:
             ThreadStatus indicating preservation reason or pending deletion
         """
         # 1. Check for KEEP label (keep forever)
-        keep_label_id = self.gmail.get_labels().get(self.settings.keep_label)
+        keep_label_id = self.gmail.get_label_id(self.settings.keep_label)
         if keep_label_id and keep_label_id in thread_info.labels:
             thread_info.preserved_by_label = self.settings.keep_label
             thread_info.retention_days = None  # None means forever

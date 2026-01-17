@@ -152,6 +152,7 @@ class GmailClient:
         self.service = build("gmail", "v1", credentials=credentials)
         self._label_cache: Optional[dict] = None
         self._label_id_to_name: Optional[dict] = None
+        self._label_lower_to_actual: Optional[dict] = None
         logger.debug("Gmail client initialized")
 
     def get_labels(self) -> dict[str, str]:
@@ -170,6 +171,7 @@ class GmailClient:
         labels = result.get("labels", [])
         self._label_cache = {label["name"]: label["id"] for label in labels}
         self._label_id_to_name = {label["id"]: label["name"] for label in labels}
+        self._label_lower_to_actual = {name.lower(): name for name in self._label_cache}
         logger.debug("Loaded labels", count=len(self._label_cache))
         return self._label_cache
 
@@ -186,8 +188,25 @@ class GmailClient:
             self.get_labels()
         return self._label_id_to_name.get(label_id)
 
+    def get_label_id(self, label_name: str) -> Optional[str]:
+        """Get label ID by name (case-insensitive).
+
+        Args:
+            label_name: Name of the label
+
+        Returns:
+            Label ID or None if not found
+        """
+        labels = self.get_labels()
+        # Try exact match first
+        if label_name in labels:
+            return labels[label_name]
+        # Fall back to case-insensitive match
+        actual_name = self._label_lower_to_actual.get(label_name.lower())
+        return labels.get(actual_name) if actual_name else None
+
     def verify_label_exists(self, label_name: str) -> str:
-        """Verify a label exists and return its ID.
+        """Verify a label exists and return its ID (case-insensitive).
 
         Args:
             label_name: Name of the label to verify
@@ -198,10 +217,10 @@ class GmailClient:
         Raises:
             LabelNotFoundError: If label doesn't exist
         """
-        labels = self.get_labels()
-        if label_name not in labels:
+        label_id = self.get_label_id(label_name)
+        if label_id is None:
             raise LabelNotFoundError(label_name)
-        return labels[label_name]
+        return label_id
 
     def count_threads_with_label(self, label_name: str) -> int:
         """Count threads that have a specific label.
