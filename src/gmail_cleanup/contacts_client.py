@@ -1,27 +1,20 @@
 """Google Contacts (People) API client wrapper."""
 
-import time
 from typing import Dict, List, Optional, Set
 
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
 
-from gmail_cleanup.exceptions import ApiError, ContactGroupNotFoundError, RateLimitError
+from gmail_cleanup.api_utils import RetryableAPIClient
+from gmail_cleanup.exceptions import ContactGroupNotFoundError
 from gmail_cleanup.logging_config import get_logger
 from gmail_cleanup.models import ContactGroup
 
 logger = get_logger("contacts_client")
 
-# Retry configuration
-MAX_RETRIES = 5
-BASE_DELAY = 1.0
-MAX_DELAY = 60.0
-RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
-
-class ContactsClient:
-    """Client for Google People API operations."""
+class ContactsClient(RetryableAPIClient):
+    """Client for Google People API operations with automatic retry logic."""
 
     def __init__(self, credentials: Credentials):
         """Initialize Contacts client.
@@ -33,6 +26,14 @@ class ContactsClient:
         self._groups_cache: Optional[Dict[str, ContactGroup]] = None
         self._keeper_emails_cache: Optional[Set[str]] = None
         logger.debug("Contacts client initialized")
+
+    def _log_retry(self, attempt: int, delay: float, reason: str) -> None:
+        """Log retry attempt with Contacts client context."""
+        logger.warning(
+            reason,
+            attempt=attempt,
+            retry_after=delay,
+        )
 
     def list_contact_groups(self) -> List[ContactGroup]:
         """List all contact groups.
@@ -166,13 +167,16 @@ class ContactsClient:
 
         Returns:
             Set of normalized email addresses
+
+        Note:
+            Google People API limits getBatchGet to 50 resources per request.
         """
         emails: Set[str] = set()
 
         # Process in batches of 50 (API limit)
-        batch_size = 50
-        for i in range(0, len(resource_names), batch_size):
-            batch = resource_names[i : i + batch_size]
+        PEOPLE_API_BATCH_SIZE = 50
+        for i in range(0, len(resource_names), PEOPLE_API_BATCH_SIZE):
+            batch = resource_names[i : i + PEOPLE_API_BATCH_SIZE]
 
             result = self._execute_with_retry(
                 self.service.people().getBatchGet(
@@ -189,53 +193,3 @@ class ContactsClient:
                         emails.add(email_value.lower().strip())
 
         return emails
-
-    def _execute_with_retry(self, request):
-        """Execute an API request with exponential backoff.
-
-        Args:
-            request: Google API request object
-
-        Returns:
-            API response
-
-        Raises:
-            RateLimitError: If rate limit exceeded after all retries
-            ApiError: For other API errors
-        """
-        last_error = None
-        delay = BASE_DELAY
-
-        for attempt in range(MAX_RETRIES):
-            try:
-                return request.execute()
-            except HttpError as e:
-                last_error = e
-                status = e.resp.status
-
-                if status not in RETRYABLE_STATUS_CODES:
-                    raise ApiError(str(e), status_code=status)
-
-                if status == 429:
-                    retry_after = e.resp.get("Retry-After")
-                    if retry_after:
-                        delay = int(retry_after)
-                    logger.warning(
-                        "Rate limited",
-                        attempt=attempt + 1,
-                        retry_after=delay,
-                    )
-                else:
-                    logger.warning(
-                        "API error, retrying",
-                        attempt=attempt + 1,
-                        status=status,
-                        delay=delay,
-                    )
-
-                time.sleep(delay)
-                delay = min(delay * 2, MAX_DELAY)
-
-        if last_error and last_error.resp.status == 429:
-            raise RateLimitError(retry_after=int(delay))
-        raise ApiError(f"API request failed after {MAX_RETRIES} attempts: {last_error}")

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Set, Tuple
 
-import httplib2
+import requests
 
 from gmail_cleanup.cache import (
     CachedDecision,
@@ -184,23 +184,34 @@ class CleanupService:
         else:
             logger.info("No KEEP_* labels discovered")
 
-    def _validate_cache(self) -> None:
-        """Validate cache and invalidate stale entries."""
-        if not self._cache:
-            return
+    def _get_keeper_emails_hash(self) -> str:
+        """Compute hash of keeper emails.
 
-        # Get current hashes
-        current_keeper_hash = compute_hash(self._keeper_emails or set())
+        Returns:
+            SHA256 hash (truncated to 16 chars) of keeper emails
+        """
+        return compute_hash(self._keeper_emails or set())
 
-        # Get all KEEP_* label names for hash
+    def _get_keep_labels_hash(self) -> str:
+        """Compute hash of KEEP_* label names.
+
+        Returns:
+            SHA256 hash (truncated to 16 chars) of KEEP_* label names
+        """
         all_labels = self.gmail.get_labels()
         keep_labels = {
             name for name in all_labels.keys()
             if parse_keep_days_label(name) is not None
         }
-        current_labels_hash = compute_hash(keep_labels)
+        return compute_hash(keep_labels)
+
+    def _validate_cache(self) -> None:
+        """Validate cache and invalidate stale entries."""
+        if not self._cache:
+            return
 
         # Check keeper emails hash
+        current_keeper_hash = self._get_keeper_emails_hash()
         stored_keeper_hash = self._cache.get_keeper_emails_hash()
         if stored_keeper_hash and stored_keeper_hash != current_keeper_hash:
             count = self._cache.invalidate_by_reason(CachedReason.CONTACT)
@@ -210,6 +221,7 @@ class CleanupService:
             )
 
         # Check KEEP_* labels hash
+        current_labels_hash = self._get_keep_labels_hash()
         stored_labels_hash = self._cache.get_keep_labels_hash()
         if stored_labels_hash and stored_labels_hash != current_labels_hash:
             count = self._cache.invalidate_by_reason(CachedReason.LABEL_DAYS)
@@ -244,17 +256,8 @@ class CleanupService:
             return
 
         # Store current hashes
-        current_keeper_hash = compute_hash(self._keeper_emails or set())
-        self._cache.set_keeper_emails_hash(current_keeper_hash)
-
-        # Store KEEP_* labels hash
-        all_labels = self.gmail.get_labels()
-        keep_labels = {
-            name for name in all_labels.keys()
-            if parse_keep_days_label(name) is not None
-        }
-        current_labels_hash = compute_hash(keep_labels)
-        self._cache.set_keep_labels_hash(current_labels_hash)
+        self._cache.set_keeper_emails_hash(self._get_keeper_emails_hash())
+        self._cache.set_keep_labels_hash(self._get_keep_labels_hash())
 
         # Store run timestamp
         self._cache.set_last_run_at(datetime.now())
@@ -301,6 +304,139 @@ class CleanupService:
 
         self._cache.save_decision(decision)
 
+    def _validate_thread_age(self, thread_info: ThreadInfo) -> Tuple[bool, int, int]:
+        """Validate if thread meets age threshold for processing.
+
+        Args:
+            thread_info: Thread information
+
+        Returns:
+            Tuple of (is_valid, age_days, min_threshold)
+            - is_valid: True if thread meets age threshold
+            - age_days: Actual age of thread in days
+            - min_threshold: Minimum age threshold that applies
+        """
+        now = datetime.now(timezone.utc)
+        thread_date = thread_info.date
+        if thread_date.tzinfo is None:
+            thread_date = thread_date.replace(tzinfo=timezone.utc)
+        age_days = (now - thread_date).days
+
+        # Determine minimum age threshold for this thread
+        min_threshold = self.settings.days_threshold
+        if self._keep_days_labels:
+            # Check if thread has any KEEP_* labels
+            for label_name in thread_info.label_names:
+                if label_name in self._keep_days_labels:
+                    label_days = self._keep_days_labels[label_name]
+                    min_threshold = min(min_threshold, label_days)
+
+        is_valid = age_days >= min_threshold
+        return (is_valid, age_days, min_threshold)
+
+    def _handle_thread_status(
+        self, thread_info: ThreadInfo, status: ThreadStatus, stats: RunStatistics
+    ) -> None:
+        """Handle a thread based on its determined status.
+
+        Args:
+            thread_info: Thread information
+            status: Determined status
+            stats: Statistics to update
+        """
+        if status == ThreadStatus.PRESERVED_BY_LABEL:
+            stats.threads_preserved_by_label += 1
+            self._save_to_cache(thread_info, status)
+            logger.debug(
+                "Thread preserved by label",
+                thread_id=thread_info.id,
+                subject=thread_info.subject,
+                label=thread_info.preserved_by_label,
+            )
+        elif status == ThreadStatus.PRESERVED_BY_LABEL_DAYS:
+            stats.threads_preserved_by_label_days += 1
+            self._save_to_cache(thread_info, status)
+            logger.debug(
+                "Thread preserved by KEEP_nnn label",
+                thread_id=thread_info.id,
+                subject=thread_info.subject,
+                label=thread_info.preserved_by_label,
+                retention_days=thread_info.retention_days,
+            )
+        elif status == ThreadStatus.PRESERVED_BY_CONTACT:
+            stats.threads_preserved_by_contact += 1
+            self._save_to_cache(thread_info, status)
+            # Update contact location stats
+            for loc in thread_info.preserved_contact_locations:
+                stats.contact_location_stats.increment(loc)
+            logger.debug(
+                "Thread preserved by contact",
+                thread_id=thread_info.id,
+                subject=thread_info.subject,
+                contact=thread_info.preserved_by_contact,
+                locations=[loc.value for loc in thread_info.preserved_contact_locations],
+            )
+        else:
+            # Delete the thread
+            self._delete_thread(thread_info, stats)
+
+    def _process_single_thread(
+        self, thread_id: str, stats: RunStatistics
+    ) -> bool:
+        """Process a single thread.
+
+        Args:
+            thread_id: Thread ID to process
+            stats: Statistics to update
+
+        Returns:
+            True if processing should continue, False if should stop
+        """
+        try:
+            # Check cache first (skip if already known to be kept)
+            if self._cache and self._cache.is_cached_keep(thread_id):
+                stats.threads_skipped_cached += 1
+                logger.debug("Thread skipped (cached keep)", thread_id=thread_id)
+                return True
+
+            thread_info = self.gmail.get_thread_info(thread_id)
+            stats.threads_scanned += 1
+
+            # Validate thread age
+            is_valid_age, age_days, min_threshold = self._validate_thread_age(thread_info)
+            if not is_valid_age:
+                stats.threads_skipped_too_new += 1
+                logger.warning(
+                    "Thread skipped (not old enough)",
+                    thread_id=thread_id,
+                    age_days=age_days,
+                    threshold=min_threshold,
+                    date=thread_info.date.isoformat(),
+                )
+                return True
+
+            # Determine if thread should be preserved
+            status = self._determine_status(thread_info)
+            thread_info.status = status
+
+            # Handle thread based on status
+            self._handle_thread_status(thread_info, status, stats)
+
+            # Log progress periodically
+            if stats.threads_scanned % 100 == 0:
+                self._log_progress(stats)
+
+            return True
+
+        except Exception as e:
+            logger.error(
+                "Error processing thread",
+                thread_id=thread_id,
+                error=str(e),
+            )
+            stats.threads_errored += 1
+            return True
+
     def _process_threads(self, stats: RunStatistics) -> None:
         """Process threads matching cleanup criteria.
 
@@ -327,105 +463,9 @@ class CleanupService:
                 logger.info("Shutdown requested, stopping gracefully")
                 break
 
-            try:
-                # Check cache first (skip if already known to be kept)
-                if self._cache and self._cache.is_cached_keep(thread_id):
-                    stats.threads_skipped_cached += 1
-                    logger.debug("Thread skipped (cached keep)", thread_id=thread_id)
-                    continue
-
-                thread_info = self.gmail.get_thread_info(thread_id)
-                stats.threads_scanned += 1
-
-                # Verify thread meets the appropriate age threshold
-                # For threads with KEEP_* labels, use their retention period
-                # For threads without, use the global days_threshold
-                now = datetime.now(timezone.utc)
-                thread_date = thread_info.date
-                if thread_date.tzinfo is None:
-                    # Assume UTC if no timezone
-                    thread_date = thread_date.replace(tzinfo=timezone.utc)
-                age_days = (now - thread_date).days
-
-                # Determine the minimum age threshold for this thread
-                min_threshold = self.settings.days_threshold
-                if self._keep_days_labels:
-                    # Check if thread has any KEEP_* labels
-                    for label_name in thread_info.label_names:
-                        if label_name in self._keep_days_labels:
-                            # Use the label's retention period as threshold
-                            label_days = self._keep_days_labels[label_name]
-                            min_threshold = min(min_threshold, label_days)
-
-                if age_days < min_threshold:
-                    stats.threads_skipped_too_new += 1
-                    logger.warning(
-                        "Thread skipped (not old enough)",
-                        thread_id=thread_id,
-                        age_days=age_days,
-                        threshold=min_threshold,
-                        date=thread_info.date.isoformat(),
-                    )
-                    continue
-
-                # Determine if thread should be preserved
-                status = self._determine_status(thread_info)
-                thread_info.status = status
-
-                if status == ThreadStatus.PRESERVED_BY_LABEL:
-                    stats.threads_preserved_by_label += 1
-                    self._save_to_cache(thread_info, status)
-                    logger.debug(
-                        "Thread preserved by label",
-                        thread_id=thread_id,
-                        subject=thread_info.subject,
-                        label=thread_info.preserved_by_label,
-                    )
-                elif status == ThreadStatus.PRESERVED_BY_LABEL_DAYS:
-                    stats.threads_preserved_by_label_days += 1
-                    self._save_to_cache(thread_info, status)
-                    logger.debug(
-                        "Thread preserved by KEEP_nnn label",
-                        thread_id=thread_id,
-                        subject=thread_info.subject,
-                        label=thread_info.preserved_by_label,
-                        retention_days=thread_info.retention_days,
-                    )
-                elif status == ThreadStatus.PRESERVED_BY_CONTACT:
-                    stats.threads_preserved_by_contact += 1
-                    self._save_to_cache(thread_info, status)
-                    # Update contact location stats
-                    for loc in thread_info.preserved_contact_locations:
-                        if loc == AddressLocation.FROM:
-                            stats.contact_location_stats.from_count += 1
-                        elif loc == AddressLocation.TO:
-                            stats.contact_location_stats.to_count += 1
-                        elif loc == AddressLocation.CC:
-                            stats.contact_location_stats.cc_count += 1
-                        elif loc == AddressLocation.BCC:
-                            stats.contact_location_stats.bcc_count += 1
-                    logger.debug(
-                        "Thread preserved by contact",
-                        thread_id=thread_id,
-                        subject=thread_info.subject,
-                        contact=thread_info.preserved_by_contact,
-                        locations=[loc.value for loc in thread_info.preserved_contact_locations],
-                    )
-                else:
-                    # Delete the thread
-                    self._delete_thread(thread_info, stats)
-
-                # Log progress periodically
-                if stats.threads_scanned % 100 == 0:
-                    self._log_progress(stats)
-
-            except Exception as e:
-                logger.error(
-                    "Error processing thread",
-                    thread_id=thread_id,
-                    error=str(e),
-                )
-                stats.threads_errored += 1
+            # Process thread
+            if not self._process_single_thread(thread_id, stats):
+                break
 
     def _determine_status(self, thread_info: ThreadInfo) -> ThreadStatus:
         """Determine if a thread should be preserved.
@@ -462,7 +502,11 @@ class CleanupService:
         if keep_days_result:
             label_name, days = keep_days_result
             # Check if email is still within retention period
-            email_age_days = (datetime.now() - thread_info.date).days
+            now = datetime.now(timezone.utc)
+            thread_date = thread_info.date
+            if thread_date.tzinfo is None:
+                thread_date = thread_date.replace(tzinfo=timezone.utc)
+            email_age_days = (now - thread_date).days
             if email_age_days <= days:
                 thread_info.preserved_by_label = label_name
                 thread_info.retention_days = days
@@ -653,17 +697,17 @@ class CleanupService:
         )
 
         try:
-            http = httplib2.Http()
-            response, content = http.request(
+            response = requests.post(
                 self.settings.webhook_url,
-                method="POST",
-                body=payload.model_dump_json(),
+                json=payload.model_dump(),
                 headers={"Content-Type": "application/json"},
+                timeout=10,
             )
+            response.raise_for_status()
             logger.debug(
                 "Webhook sent",
                 url=self.settings.webhook_url,
-                status=response.status,
+                status=response.status_code,
             )
         except Exception as e:
             logger.warning(

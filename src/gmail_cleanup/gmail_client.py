@@ -2,25 +2,18 @@
 
 import email.utils
 import re
-import time
 from datetime import datetime
 from typing import Iterator, List, Optional, Set
 
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
 
-from gmail_cleanup.exceptions import ApiError, LabelNotFoundError, RateLimitError
+from gmail_cleanup.api_utils import RetryableAPIClient
+from gmail_cleanup.exceptions import LabelNotFoundError
 from gmail_cleanup.logging_config import get_logger
 from gmail_cleanup.models import ThreadAddresses, ThreadInfo, ThreadStatus
 
 logger = get_logger("gmail_client")
-
-# Retry configuration
-MAX_RETRIES = 5
-BASE_DELAY = 1.0
-MAX_DELAY = 60.0
-RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
 def build_search_query(
@@ -140,8 +133,8 @@ def build_search_query(
     return " OR ".join(all_queries)
 
 
-class GmailClient:
-    """Client for Gmail API operations."""
+class GmailClient(RetryableAPIClient):
+    """Client for Gmail API operations with automatic retry logic."""
 
     def __init__(self, credentials: Credentials):
         """Initialize Gmail client.
@@ -154,6 +147,14 @@ class GmailClient:
         self._label_id_to_name: Optional[dict] = None
         self._label_lower_to_actual: Optional[dict] = None
         logger.debug("Gmail client initialized")
+
+    def _log_retry(self, attempt: int, delay: float, reason: str) -> None:
+        """Log retry attempt with Gmail client context."""
+        logger.warning(
+            reason,
+            attempt=attempt,
+            retry_after=delay,
+        )
 
     def get_labels(self) -> dict[str, str]:
         """Get all Gmail labels.
@@ -489,55 +490,3 @@ class GmailClient:
             addresses = [m.lower() for m in re.findall(pattern, header_value)]
 
         return addresses
-
-    def _execute_with_retry(self, request):
-        """Execute an API request with exponential backoff.
-
-        Args:
-            request: Google API request object
-
-        Returns:
-            API response
-
-        Raises:
-            RateLimitError: If rate limit exceeded after all retries
-            ApiError: For other API errors
-        """
-        last_error = None
-        delay = BASE_DELAY
-
-        for attempt in range(MAX_RETRIES):
-            try:
-                return request.execute()
-            except HttpError as e:
-                last_error = e
-                status = e.resp.status
-
-                if status not in RETRYABLE_STATUS_CODES:
-                    raise ApiError(str(e), status_code=status)
-
-                if status == 429:
-                    # Rate limited - check for Retry-After header
-                    retry_after = e.resp.get("Retry-After")
-                    if retry_after:
-                        delay = int(retry_after)
-                    logger.warning(
-                        "Rate limited",
-                        attempt=attempt + 1,
-                        retry_after=delay,
-                    )
-                else:
-                    logger.warning(
-                        "API error, retrying",
-                        attempt=attempt + 1,
-                        status=status,
-                        delay=delay,
-                    )
-
-                time.sleep(delay)
-                delay = min(delay * 2, MAX_DELAY)
-
-        # All retries exhausted
-        if last_error and last_error.resp.status == 429:
-            raise RateLimitError(retry_after=int(delay))
-        raise ApiError(f"API request failed after {MAX_RETRIES} attempts: {last_error}")

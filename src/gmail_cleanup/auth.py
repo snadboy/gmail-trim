@@ -1,6 +1,7 @@
 """OAuth2 authentication handling for Google APIs."""
 
 import os
+import platform
 from pathlib import Path
 from typing import Optional
 
@@ -147,9 +148,13 @@ def _save_token(creds: Credentials, token_path: Path) -> None:
     with open(token_path, "w") as f:
         f.write(creds.to_json())
 
-    # Set restrictive permissions (owner read/write only)
-    os.chmod(token_path, 0o600)
-    logger.debug("Token saved", token_path=str(token_path))
+    # Set restrictive permissions (Unix-like systems only)
+    # Windows uses different permission model (ACLs)
+    if platform.system() != "Windows":
+        os.chmod(token_path, 0o600)
+        logger.debug("Token saved with 600 permissions", token_path=str(token_path))
+    else:
+        logger.debug("Token saved (permissions not set on Windows)", token_path=str(token_path))
 
 
 def verify_credentials(creds: Credentials) -> dict:

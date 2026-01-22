@@ -193,6 +193,15 @@ class ContactLocationStats(BaseModel):
         """Total matches (a thread can match multiple locations)."""
         return self.from_count + self.to_count + self.cc_count + self.bcc_count
 
+    def increment(self, location: AddressLocation) -> None:
+        """Increment count for a specific address location.
+
+        Args:
+            location: The address location to increment
+        """
+        attr = f"{location.value}_count"
+        setattr(self, attr, getattr(self, attr) + 1)
+
 
 class RunStatistics(BaseModel):
     """Statistics for a cleanup run."""
